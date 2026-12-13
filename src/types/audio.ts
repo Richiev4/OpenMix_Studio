@@ -68,12 +68,17 @@ export interface TrackAsset {
   fileName: string;
   /** Path relative to a linked DJ Folder (e.g., "House/Groove.wav") when imported from a folder */
   relativePath?: string;
+  /** Absolute file path on disk in the Windows Electron desktop app (enables disk streaming) */
+  localFilePath?: string;
+  /** Custom `media://` streaming URL in the Electron desktop app */
+  mediaUrl?: string;
   fileSize: number;
   lastModified?: number;
   duration: number;
   sampleRate: number;
   channels: number;
-  audioBuffer: AudioBuffer;
+  /** In-memory decoded AudioBuffer (used in browser mode; omitted in Desktop disk-streaming mode) */
+  audioBuffer?: AudioBuffer;
   /** Downsampled peak amplitudes [0..1] for fast canvas rendering */
   waveformPeaks: Float32Array;
   /** Low/Mid/High energy bands [0..1] per peak bucket for RGB-style frequency coloring */
@@ -275,12 +280,17 @@ export interface TrackCompatibility {
 
 /** Audio file discovered inside a linked DJ Folder */
 export interface FolderAudioFile {
-  file: File;
+  /** Browser File object (omitted in Electron desktop mode where files stream directly from localFilePath) */
+  file?: File;
+  /** Absolute file path on disk in Electron desktop mode */
+  localFilePath?: string;
+  /** Custom `media://` streaming URL in Electron desktop mode */
+  mediaUrl?: string;
   fileName: string;
   relativePath: string;
   fileSize: number;
   lastModified: number;
-  /** Pre-analyzed BPM/Key/duration metadata (cached in IndexedDB) */
+  /** Pre-analyzed BPM/Key/duration metadata (cached in IndexedDB / Desktop disk cache) */
   analysis?: TrackAnalysisMeta;
   /** True if decoding failed during pre-scan */
   analysisError?: boolean;

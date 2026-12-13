@@ -26,7 +26,7 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import {
-  autoAlignOverlapShiftSec,
+  autoAlignOverlapShiftSecAsync,
   detectBeatOffsetForBuffer,
   formatTimecode,
 } from '../audio/analysis';
@@ -70,6 +70,7 @@ import {
   snapClipStartToBeatGrid,
   snapSecondsWithTempoMap,
 } from '../audio/tempoMap';
+import { getDesktopApi } from '../platform/desktopBridge';
 import type {
   AutoMixDefaults,
   AutomationCurveType,
@@ -5458,36 +5459,37 @@ export const NleTimeline: React.FC<NleTimelineProps> = ({
                   disabled={!overlapRef}
                   onClick={() => {
                     if (!overlapRef) return;
-                    const res = autoAlignOverlapShiftSec({
+                    void autoAlignOverlapShiftSecAsync({
                       project,
                       targetClip: menuClip,
                       targetAsset: menuAsset,
                       referenceClip: overlapRef.clip,
                       referenceAsset: overlapRef.asset,
+                    }).then((res) => {
+                      if (autoLockTimerRef.current !== null) {
+                        window.clearTimeout(autoLockTimerRef.current);
+                      }
+                      if (!res) {
+                        setAutoLockStatus({ clipId: menuClip.id, label: 'No kicks found' });
+                      } else {
+                        const nextStart = Math.max(
+                          0,
+                          Math.round((menuClip.startSec + res.deltaSec) * 10000) / 10000
+                        );
+                        onMoveClip(menuTrack.id, menuTrack.id, menuClip.id, nextStart);
+                        onCommitTempoChange?.();
+                        const ms = Math.round(res.deltaSec * 1000);
+                        setAutoLockStatus({
+                          clipId: menuClip.id,
+                          label:
+                            ms === 0 ? 'Locked (0ms)' : `Locked ${ms > 0 ? `+${ms}` : ms}ms`,
+                        });
+                      }
+                      autoLockTimerRef.current = window.setTimeout(() => {
+                        setAutoLockStatus(null);
+                        autoLockTimerRef.current = null;
+                      }, 2800);
                     });
-                    if (autoLockTimerRef.current !== null) {
-                      window.clearTimeout(autoLockTimerRef.current);
-                    }
-                    if (!res) {
-                      setAutoLockStatus({ clipId: menuClip.id, label: 'No kicks found' });
-                    } else {
-                      const nextStart = Math.max(
-                        0,
-                        Math.round((menuClip.startSec + res.deltaSec) * 10000) / 10000
-                      );
-                      onMoveClip(menuTrack.id, menuTrack.id, menuClip.id, nextStart);
-                      onCommitTempoChange?.();
-                      const ms = Math.round(res.deltaSec * 1000);
-                      setAutoLockStatus({
-                        clipId: menuClip.id,
-                        label:
-                          ms === 0 ? 'Locked (0ms)' : `Locked ${ms > 0 ? `+${ms}` : ms}ms`,
-                      });
-                    }
-                    autoLockTimerRef.current = window.setTimeout(() => {
-                      setAutoLockStatus(null);
-                      autoLockTimerRef.current = null;
-                    }, 2800);
                   }}
                   className="flex-1 px-2 py-1 rounded bg-om-positive/15 hover:bg-om-positive/25 disabled:opacity-40 disabled:cursor-not-allowed border border-om-positive/45 font-medium text-om-positive cursor-pointer text-center"
                   title={
@@ -5703,14 +5705,28 @@ export const NleTimeline: React.FC<NleTimelineProps> = ({
                         <button
                           type="button"
                           onClick={() => {
-                            const detected = detectBeatOffsetForBuffer(
-                              menuAsset.audioBuffer,
-                              menuAsset.bpm
-                            );
-                            onUpdateTrackBeatOffset(
-                              menuAsset.id,
-                              Math.round(detected * 10000) / 10000
-                            );
+                            if (menuAsset.audioBuffer) {
+                              const detected = detectBeatOffsetForBuffer(
+                                menuAsset.audioBuffer,
+                                menuAsset.bpm
+                              );
+                              onUpdateTrackBeatOffset(
+                                menuAsset.id,
+                                Math.round(detected * 10000) / 10000
+                              );
+                              return;
+                            }
+                            const api = getDesktopApi();
+                            if (api && menuAsset.localFilePath) {
+                              void api
+                                .detectBeatOffsetFromDisk(menuAsset.localFilePath, menuAsset.bpm)
+                                .then((detected) => {
+                                  onUpdateTrackBeatOffset(
+                                    menuAsset.id,
+                                    Math.round(detected * 10000) / 10000
+                                  );
+                                });
+                            }
                           }}
                           className="px-2 py-0.5 rounded bg-om-hover hover:bg-om-control-hover border border-white/[0.08] text-om-text-muted hover:text-white cursor-pointer"
                           title="Re-detect downbeat transient phase from kick onset energy"

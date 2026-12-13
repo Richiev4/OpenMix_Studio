@@ -1,9 +1,16 @@
 import type {
+  FolderAudioFile,
   NleClip,
   TrackAnalysisMeta,
   TrackAsset,
   TrackCompatibility,
 } from '../types/audio';
+import {
+  analyzeDesktopTrackToAsset,
+  getDesktopApi,
+  loadTrackPcmWindow,
+  resolveDesktopFilePath,
+} from '../platform/desktopBridge';
 import {
   evaluateBpmAt,
   integrateClipSourceOffsetSec,
@@ -66,7 +73,7 @@ export const ALL_MUSICAL_KEYS = [
  * Computes multi-band waveform peaks so both overview and zoomed waveforms
  * render crisp low/mid/high energy coloration at 60fps.
  */
-function extractWaveformPeaks(buffer: AudioBuffer, bucketCount = 1800) {
+export function extractWaveformPeaks(buffer: AudioBuffer, bucketCount = 1800) {
   const ch0 = buffer.getChannelData(0);
   const ch1 = buffer.numberOfChannels > 1 ? buffer.getChannelData(1) : ch0;
   const totalSamples = ch0.length;
@@ -771,6 +778,7 @@ function buildTimelineComplexOnset(
   dtSec: number
 ): Float32Array {
   const buffer = asset.audioBuffer;
+  if (!buffer) return new Float32Array(0);
   const ch0 = buffer.getChannelData(0);
   const ch1 = buffer.numberOfChannels > 1 ? buffer.getChannelData(1) : null;
   const canStretch = clip.stretchToMasterBpm && asset.bpm > 0;
@@ -790,6 +798,127 @@ function buildTimelineComplexOnset(
     sampleDurSec,
     dtSec
   );
+}
+
+/**
+ * Async version of `autoAlignOverlapShiftSec` that works seamlessly on both Web (in-memory AudioBuffer)
+ * and Desktop (streaming only the <= 16-second overlap PCM window from disk via FFmpeg).
+ */
+export async function autoAlignOverlapShiftSecAsync(params: {
+  project: TempoMapSource;
+  targetClip: Pick<NleClip, 'startSec' | 'durationSec' | 'offsetSec' | 'stretchToMasterBpm'>;
+  targetAsset: Pick<TrackAsset, 'id' | 'audioBuffer' | 'localFilePath' | 'duration' | 'sampleRate' | 'bpm'>;
+  referenceClip: Pick<NleClip, 'startSec' | 'durationSec' | 'offsetSec' | 'stretchToMasterBpm'>;
+  referenceAsset: Pick<TrackAsset, 'id' | 'audioBuffer' | 'localFilePath' | 'duration' | 'sampleRate' | 'bpm'>;
+}): Promise<{ deltaSec: number; confidence: number } | null> {
+  const { project, targetClip, targetAsset, referenceClip, referenceAsset } = params;
+  if (targetAsset.audioBuffer && referenceAsset.audioBuffer) {
+    return autoAlignOverlapShiftSec(params);
+  }
+
+  const ovStart = Math.max(targetClip.startSec, referenceClip.startSec);
+  const ovEnd = Math.min(
+    targetClip.startSec + targetClip.durationSec,
+    referenceClip.startSec + referenceClip.durationSec
+  );
+  const ovDur = ovEnd - ovStart;
+  if (ovDur < 0.8) return null;
+
+  const sampleDur = Math.min(ovDur, 16);
+  const sampleStart = ovStart + (ovDur - sampleDur) * 0.5;
+  const dtSec = 0.004;
+
+  const buildWindowOnset = async (
+    clip: Pick<NleClip, 'startSec' | 'offsetSec' | 'stretchToMasterBpm'>,
+    asset: Pick<TrackAsset, 'id' | 'audioBuffer' | 'localFilePath' | 'duration' | 'sampleRate' | 'bpm'>
+  ): Promise<Float32Array> => {
+    if (asset.audioBuffer) {
+      return buildTimelineComplexOnset(project, clip, asset, sampleStart, sampleDur, dtSec);
+    }
+    const canStretch = clip.stretchToMasterBpm && asset.bpm > 0;
+    const mapTime = (tSec: number) => {
+      const local = Math.max(0, tSec - clip.startSec);
+      const srcDelta = canStretch
+        ? integrateClipSourceOffsetSec(project, clip.startSec, local, asset.bpm)
+        : local;
+      return clip.offsetSec + srcDelta;
+    };
+    const src0 = Math.max(0, mapTime(sampleStart) - 0.15);
+    const src1 = Math.min(asset.duration, mapTime(sampleStart + sampleDur) + 0.15);
+    const winDur = Math.max(0.25, src1 - src0);
+    const pcm = await loadTrackPcmWindow(asset, src0, winDur, 22050, false);
+    if (!pcm || pcm.frameCount < 512) return new Float32Array(0);
+
+    return computeTimelineComplexOnsetCurve(
+      pcm.left,
+      pcm.right,
+      pcm.sampleRate,
+      (tSec) => mapTime(tSec) - pcm.startSec,
+      sampleStart,
+      sampleDur,
+      dtSec
+    );
+  };
+
+  const [refFlux, tgtFlux] = await Promise.all([
+    buildWindowOnset(referenceClip, referenceAsset),
+    buildWindowOnset(targetClip, targetAsset),
+  ]);
+
+  const n = Math.min(refFlux.length, tgtFlux.length);
+  if (n < 80) return null;
+
+  const midBpm = evaluateBpmAt(project, sampleStart + sampleDur * 0.5);
+  const maxShiftSec = (60 / Math.max(50, midBpm)) * 0.52;
+  const maxLagFrames = Math.min(Math.floor(n * 0.35), Math.ceil(maxShiftSec / dtSec));
+
+  const sampleTgt = (idxFloat: number): number => {
+    if (idxFloat < 0 || idxFloat >= n - 1) return 0;
+    const i0 = Math.floor(idxFloat);
+    const frac = idxFloat - i0;
+    return tgtFlux[i0] * (1 - frac) + tgtFlux[i0 + 1] * frac;
+  };
+
+  const scoreLag = (lagFrames: number): number => {
+    const fMin = Math.max(0, Math.ceil(lagFrames));
+    const fMax = Math.min(n - 1, Math.floor(n - 1 + lagFrames));
+    if (fMax - fMin < 40) return -1;
+    let dot = 0;
+    let eRef = 1e-12;
+    let eTgt = 1e-12;
+    for (let f = fMin; f <= fMax; f++) {
+      const r = refFlux[f];
+      const t = sampleTgt(f - lagFrames);
+      dot += r * t;
+      eRef += r * r;
+      eTgt += t * t;
+    }
+    return dot / Math.sqrt(eRef * eTgt);
+  };
+
+  let bestLag = 0;
+  let bestScore = -1;
+  for (let lag = -maxLagFrames; lag <= maxLagFrames; lag++) {
+    const sc = scoreLag(lag);
+    if (sc > bestScore) {
+      bestScore = sc;
+      bestLag = lag;
+    }
+  }
+
+  let refinedLag = bestLag;
+  let refinedScore = bestScore;
+  for (let lag = bestLag - 1.0; lag <= bestLag + 1.0 + 1e-6; lag += 0.125) {
+    const sc = scoreLag(lag);
+    if (sc > refinedScore) {
+      refinedScore = sc;
+      refinedLag = lag;
+    }
+  }
+
+  if (refinedScore <= 0.02) return null;
+  const deltaSec = Math.round(refinedLag * dtSec * 10000) / 10000;
+  return { deltaSec, confidence: refinedScore };
 }
 
 /**
@@ -899,7 +1028,7 @@ export function autoAlignOverlapShiftSec(params: {
  * Estimates the musical key + Camelot code via Goertzel pitch-class chroma
  * accumulation matched against Krumhansl-Schmuckler major/minor profiles.
  */
-function detectMusicalKey(buffer: AudioBuffer): { musicalKey: string; camelotCode: string } {
+export function detectMusicalKey(buffer: AudioBuffer): { musicalKey: string; camelotCode: string } {
   const sr = buffer.sampleRate;
   const ch0 = buffer.getChannelData(0);
   const ch1 = buffer.numberOfChannels > 1 ? buffer.getChannelData(1) : ch0;
@@ -1044,11 +1173,36 @@ export function analyzeAudioBufferMeta(audioBuffer: AudioBuffer): TrackAnalysisM
 /**
  * Decodes an audio file solely to extract BPM, beat phase offset, musical key,
  * Camelot code, and duration, letting the temporary AudioBuffer be garbage-collected.
+ * On Desktop (Electron), streams directly from disk via bundled FFmpeg and caches results on disk.
  */
 export async function analyzeAudioFileMeta(
-  file: File,
-  audioCtx: AudioContext
+  fileOrItem: File | Pick<FolderAudioFile, 'file' | 'localFilePath'>,
+  audioCtx: AudioContext,
+  forceRescan = false
 ): Promise<TrackAnalysisMeta> {
+  const api = getDesktopApi();
+  const file = fileOrItem instanceof File ? fileOrItem : fileOrItem.file;
+  const localPath =
+    (fileOrItem instanceof File ? undefined : fileOrItem.localFilePath) ??
+    resolveDesktopFilePath(file);
+
+  if (api && localPath) {
+    const res = await api.analyzeTrackFromDisk(localPath, { forceRescan });
+    return {
+      bpm: res.bpm,
+      beatOffsetSec: res.beatOffsetSec,
+      manualBeatgrid: res.manualBeatgrid ? true : undefined,
+      musicalKey: res.musicalKey,
+      camelotCode: res.camelotCode,
+      duration: res.duration,
+      analyzedAt: res.analyzedAt,
+    };
+  }
+
+  if (!file) {
+    throw new Error('No audio file available to analyze.');
+  }
+
   const arrayBuffer = await file.arrayBuffer();
   const audioBuffer = await audioCtx.decodeAudioData(arrayBuffer);
   return analyzeAudioBufferMeta(audioBuffer);
@@ -1182,11 +1336,31 @@ export function scoreTrackCompatibility(
 }
 
 export async function decodeAndAnalyzeFile(
-  file: File,
+  fileOrItem: File | Pick<FolderAudioFile, 'file' | 'localFilePath' | 'fileName' | 'fileSize' | 'lastModified'>,
   audioCtx: AudioContext,
   orderIndex: number,
-  options?: DecodeTrackOptions
+  options?: DecodeTrackOptions & { forceRescan?: boolean }
 ): Promise<TrackAsset> {
+  const api = getDesktopApi();
+  const file = fileOrItem instanceof File ? fileOrItem : fileOrItem.file;
+  const localPath =
+    (fileOrItem instanceof File ? undefined : fileOrItem.localFilePath) ??
+    resolveDesktopFilePath(file);
+
+  // Desktop (Electron): stream-analyze on disk with cached RGB waveform peaks, zero Chromium PCM RAM!
+  if (api && localPath) {
+    return analyzeDesktopTrackToAsset(localPath, orderIndex, {
+      id: options?.id,
+      relativePath: options?.relativePath,
+      forceRescan: options?.forceRescan,
+      preservedMeta: options?.preservedMeta,
+    });
+  }
+
+  if (!file) {
+    throw new Error('Audio file is unavailable for decoding.');
+  }
+
   const arrayBuffer = await file.arrayBuffer();
   const audioBuffer = await audioCtx.decodeAudioData(arrayBuffer);
 

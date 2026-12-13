@@ -1,0 +1,33 @@
+appId: com.openmixstudio.desktop
+productName: OpenMix Studio
+copyright: Copyright © 2026 Richiev4
+
+directories:
+  output: out
+  buildResources: build
+
+files:
+  - dist/**/*
+  - dist-electron/**/*
+  - package.json
+  - node_modules/ffmpeg-static/**/*
+
+asar: true
+asarUnpack:
+  - node_modules/ffmpeg-static/**/*
+
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+  icon: build/icon.ico
+  artifactName: "${productName} Setup ${version}.${ext}"
+
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: OpenMix Studio
+  uninstallDisplayName: OpenMix Studio

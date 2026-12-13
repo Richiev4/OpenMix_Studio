@@ -1,5 +1,5 @@
-import React, { useEffect, useState } from 'react';
-import { AlertTriangle, Download, X } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import { AlertTriangle, CheckCircle2, Download, FolderOpen, HardDrive, X } from 'lucide-react';
 import { formatTimecode } from '../audio/analysis';
 import {
   detectAacSupport,
@@ -11,7 +11,12 @@ import {
   RECOMMENDED_MAX_WAV_BYTES,
   triggerBlobDownload,
 } from '../audio/exportUtils';
-import { getProjectMixDuration, renderNleMixdown } from '../audio/nleEngine';
+import {
+  getProjectMixDuration,
+  renderNleMixdown,
+  renderNleMixdownChunkedToDesktop,
+} from '../audio/nleEngine';
+import { getDesktopApi, isDesktopApp } from '../platform/desktopBridge';
 import type {
   ExportFormat,
   LossyBitrateKbps,
@@ -46,6 +51,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   project,
   assetsMap,
 }) => {
+  const desktopMode = isDesktopApp();
   const nleDuration = getProjectMixDuration(project);
   const [format, setFormat] = useState<ExportFormat>('wav24');
   const [bitrateKbps, setBitrateKbps] = useState<LossyBitrateKbps>(320);
@@ -53,11 +59,24 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   const [filename, setFilename] = useState('openmix-mixdown');
   const [rendering, setRendering] = useState(false);
   const [progress, setProgress] = useState(0);
+  const [phaseLabel, setPhaseLabel] = useState('Rendering mixdown...');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [savedPath, setSavedPath] = useState<string | null>(null);
   const [aacSupported, setAacSupported] = useState<boolean>(true);
+  const activeSessionRef = useRef<string | null>(null);
+  const cancelledRef = useRef(false);
 
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen) {
+      setSavedPath(null);
+      setErrorMsg(null);
+      return;
+    }
+    if (desktopMode) {
+      // Bundled FFmpeg on Desktop always supports WAV (RF64), MP3, AAC (M4A), and WebM Opus
+      setAacSupported(true);
+      return;
+    }
     let cancelled = false;
     void detectAacSupport().then((res) => {
       if (!cancelled) {
@@ -67,7 +86,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [isOpen]);
+  }, [isOpen, desktopMode]);
 
   if (!isOpen) return null;
 
@@ -83,16 +102,99 @@ export const ExportModal: React.FC<ExportModalProps> = ({
         ? estimateWavByteSize(exportDurationWithTail, 16)
         : estimateCompressedByteSize(exportDurationWithTail, bitrateKbps);
 
-  const exceedsRiffLimit = isWavFormat && estimatedBytes > MAX_RIFF_WAV_BYTES;
+  // Desktop FFmpeg uses RF64 WAV automatically so mixes over 4 GB still export cleanly!
+  const exceedsRiffLimit = !desktopMode && isWavFormat && estimatedBytes > MAX_RIFF_WAV_BYTES;
   const isLargeWavExport =
-    isWavFormat && !exceedsRiffLimit && estimatedBytes > RECOMMENDED_MAX_WAV_BYTES;
-  const aacUnavailableSelected = format === 'aac' && !aacSupported;
+    !desktopMode && isWavFormat && !exceedsRiffLimit && estimatedBytes > RECOMMENDED_MAX_WAV_BYTES;
+  const aacUnavailableSelected = !desktopMode && format === 'aac' && !aacSupported;
+
+  const handleCancelExport = () => {
+    if (rendering && activeSessionRef.current) {
+      cancelledRef.current = true;
+      const api = getDesktopApi();
+      if (api) {
+        void api.cancelExportSession(activeSessionRef.current);
+      }
+      return;
+    }
+    if (!rendering) {
+      onClose();
+    }
+  };
 
   const handleExport = async () => {
     if (exceedsRiffLimit || aacUnavailableSelected) return;
     setErrorMsg(null);
+    setSavedPath(null);
+    cancelledRef.current = false;
+
+    const desktopApi = getDesktopApi();
+
+    // --- Desktop (Electron): Disk-based chunked render + bundled FFmpeg encoding ---
+    if (desktopApi) {
+      const cleanName = (filename.trim() || 'openmix-mixdown').replace(/[^a-zA-Z0-9 _-]/g, '-');
+      const chosen = await desktopApi.chooseExportPath(cleanName, format);
+      if (!chosen) return; // User cancelled Save dialog
+
+      const sessionId = `exp_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      activeSessionRef.current = sessionId;
+      setRendering(true);
+      setProgress(0.02);
+      setPhaseLabel('Rendering audio chunks to disk...');
+
+      const unsubscribeProgress = desktopApi.onExportProgress((payload) => {
+        if (payload.sessionId !== sessionId) return;
+        const base = normalize ? 0.72 : 0.92;
+        const span = 1 - base;
+        setPhaseLabel(normalize ? 'Normalizing & encoding via FFmpeg...' : 'Finalizing file...');
+        setProgress(Math.min(0.99, base + payload.pct * span));
+      });
+
+      try {
+        await desktopApi.startExportSession({
+          sessionId,
+          outputPath: chosen.outputPath,
+          format,
+          bitrateKbps,
+          sampleRate: 44100,
+          channels: 2,
+          normalize,
+          totalDurationSec: exportDurationWithTail,
+        });
+
+        await renderNleMixdownChunkedToDesktop({
+          project,
+          assetsMap,
+          sessionId,
+          sampleRate: 44100,
+          isCancelled: () => cancelledRef.current,
+          onRenderProgress: (p) => {
+            const renderWeight = normalize ? 0.72 : 0.92;
+            setProgress(0.02 + p * (renderWeight - 0.02));
+          },
+        });
+
+        setPhaseLabel(normalize ? 'Normalizing & encoding via FFmpeg...' : 'Finalizing file...');
+        const finished = await desktopApi.finishExportSession(sessionId);
+        setProgress(1);
+        setSavedPath(finished.outputPath);
+      } catch (err) {
+        await desktopApi.cancelExportSession(sessionId);
+        if (!cancelledRef.current) {
+          setErrorMsg(err instanceof Error ? err.message : 'Desktop export failed unexpectedly.');
+        }
+      } finally {
+        unsubscribeProgress();
+        activeSessionRef.current = null;
+        setRendering(false);
+      }
+      return;
+    }
+
+    // --- Web Browser (GitHub Pages): Existing in-browser render & download ---
     setRendering(true);
     setProgress(0.05);
+    setPhaseLabel('Rendering mixdown...');
 
     try {
       // Allow React to paint the rendering progress state before heavy synchronous graph scheduling
@@ -102,6 +204,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
         setProgress(p * 0.65)
       );
 
+      setPhaseLabel('Encoding audio...');
       const { blob, extension } = await exportAudioBufferToFormat(
         masterBuffer,
         format,
@@ -170,6 +273,12 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                 <span className="text-[11px] font-mono tabular-nums text-om-text-muted">
                   ~{formatEstimatedSize(estimatedBytes)}
                 </span>
+              </div>
+            )}
+            {desktopMode && (
+              <div className="flex items-center gap-1.5 pt-1 text-[11px] text-emerald-400/90">
+                <HardDrive className="w-3.5 h-3.5 shrink-0" />
+                <span>Disk-streaming FFmpeg export enabled (low RAM for 2+ hour mixes)</span>
               </div>
             )}
           </div>
@@ -298,10 +407,32 @@ export const ExportModal: React.FC<ExportModalProps> = ({
             </div>
           )}
 
+          {savedPath && (
+            <div className="p-3 rounded bg-emerald-500/10 border border-emerald-500/35 text-xs text-emerald-200 space-y-2">
+              <div className="flex items-start gap-2">
+                <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-400" />
+                <div className="min-w-0">
+                  <div className="font-semibold text-emerald-300">Mixdown exported successfully</div>
+                  <div className="text-[11px] font-mono text-emerald-200/80 break-all mt-0.5">
+                    {savedPath}
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => void getDesktopApi()?.revealInFolder(savedPath)}
+                className="px-2.5 py-1.5 rounded bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/30 text-emerald-200 text-[11px] font-medium inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <FolderOpen className="w-3.5 h-3.5" />
+                Show in Explorer
+              </button>
+            </div>
+          )}
+
           {rendering && (
             <div className="space-y-1.5">
               <div className="flex justify-between text-[11px] font-mono text-om-text-muted">
-                <span>Rendering mixdown...</span>
+                <span>{phaseLabel}</span>
                 <span>{Math.round(progress * 100)}%</span>
               </div>
               <div className="w-full h-1.5 bg-om-base rounded-full overflow-hidden">
@@ -317,11 +448,11 @@ export const ExportModal: React.FC<ExportModalProps> = ({
         <div className="px-5 py-3.5 bg-om-footer border-t border-white/[0.08] flex items-center justify-end gap-2">
           <button
             type="button"
-            onClick={onClose}
-            disabled={rendering}
+            onClick={handleCancelExport}
+            disabled={rendering && !desktopMode}
             className="px-4 py-2 rounded-md text-xs font-medium text-om-text-muted hover:text-white cursor-pointer"
           >
-            Cancel
+            {rendering ? 'Cancel Export' : savedPath ? 'Done' : 'Cancel'}
           </button>
           <button
             type="button"
@@ -332,7 +463,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
             className="px-4 py-2 rounded-md bg-om-accent hover:bg-om-accent-bright text-om-accent-ink text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
           >
             <Download className="w-3.5 h-3.5" />
-            {rendering ? 'Rendering...' : 'Render & Download'}
+            {rendering ? 'Rendering...' : desktopMode ? 'Render & Save...' : 'Render & Download'}
           </button>
         </div>
       </div>

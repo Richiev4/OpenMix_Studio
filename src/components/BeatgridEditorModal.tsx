@@ -25,6 +25,7 @@ import {
   formatTimecode,
   getCamelotForKey,
 } from '../audio/analysis';
+import { getDesktopApi, loadTrackPcmWindow, type PcmWindowData } from '../platform/desktopBridge';
 import { nleEngine } from '../audio/nleEngine';
 import { useTheme } from '../theme/themes';
 import type { TrackAsset } from '../types/audio';
@@ -155,6 +156,8 @@ export const BeatgridEditorModal: React.FC<BeatgridEditorModalProps> = ({
   const metronomeRef = useRef(metronomeEnabled);
   const followPlayheadRef = useRef(followPlayhead);
   const trackRef = useRef(track);
+  const diskPcmRef = useRef<{ trackId: string; pcm: PcmWindowData } | null>(null);
+  const [diskPcmRev, setDiskPcmRev] = useState(0);
   const onCloseRef = useRef(onClose);
 
   draftBpmRef.current = draftBpm;
@@ -420,36 +423,80 @@ export const BeatgridEditorModal: React.FC<BeatgridEditorModalProps> = ({
   const handleAutoDetectGrid = useCallback(() => {
     const activeTrack = trackRef.current;
     if (!activeTrack) return;
-    const detected = detectBeatOffsetForBuffer(activeTrack.audioBuffer, draftBpmRef.current);
-    const normalized = normalizeBeatOffset(detected, draftBpmRef.current);
-    setDraftOffsetSec(normalized);
-    showNotice(`Mixxx phase-locked grid (${(normalized * 1000).toFixed(1)} ms)`);
+    if (activeTrack.audioBuffer) {
+      const detected = detectBeatOffsetForBuffer(activeTrack.audioBuffer, draftBpmRef.current);
+      const normalized = normalizeBeatOffset(detected, draftBpmRef.current);
+      setDraftOffsetSec(normalized);
+      showNotice(`Mixxx phase-locked grid (${(normalized * 1000).toFixed(1)} ms)`);
+      return;
+    }
+    const api = getDesktopApi();
+    if (api && activeTrack.localFilePath) {
+      showNotice('Detecting beat phase from disk...');
+      void api.detectBeatOffsetFromDisk(activeTrack.localFilePath, draftBpmRef.current).then((detected) => {
+        const normalized = normalizeBeatOffset(detected, draftBpmRef.current);
+        setDraftOffsetSec(normalized);
+        showNotice(`Mixxx phase-locked grid (${(normalized * 1000).toFixed(1)} ms)`);
+      });
+    }
   }, [showNotice]);
 
   const handleDetectFullTrack = useCallback(() => {
     const activeTrack = trackRef.current;
     if (!activeTrack) return;
-    const result = detectBpmAndOffset(activeTrack.audioBuffer);
-    const nextBpm = clampBpm(result.bpm);
-    const normalizedOffset = normalizeBeatOffset(result.beatOffsetSec, nextBpm);
-    applyBpm(nextBpm);
-    setDraftOffsetSec(normalizedOffset);
-    showNotice(
-      `Mixxx QM detected ${nextBpm} BPM · ${(normalizedOffset * 1000).toFixed(1)} ms Beat 1`
-    );
+    if (activeTrack.audioBuffer) {
+      const result = detectBpmAndOffset(activeTrack.audioBuffer);
+      const nextBpm = clampBpm(result.bpm);
+      const normalizedOffset = normalizeBeatOffset(result.beatOffsetSec, nextBpm);
+      applyBpm(nextBpm);
+      setDraftOffsetSec(normalizedOffset);
+      showNotice(
+        `Mixxx QM detected ${nextBpm} BPM · ${(normalizedOffset * 1000).toFixed(1)} ms Beat 1`
+      );
+      return;
+    }
+    const api = getDesktopApi();
+    if (api && activeTrack.localFilePath) {
+      showNotice('Analyzing full track BPM from disk...');
+      void api.detectBpmFromDisk(activeTrack.localFilePath).then((result) => {
+        const nextBpm = clampBpm(result.bpm);
+        const normalizedOffset = normalizeBeatOffset(result.beatOffsetSec, nextBpm);
+        applyBpm(nextBpm);
+        setDraftOffsetSec(normalizedOffset);
+        showNotice(
+          `Mixxx QM detected ${nextBpm} BPM · ${(normalizedOffset * 1000).toFixed(1)} ms Beat 1`
+        );
+      });
+    }
   }, [applyBpm, showNotice]);
 
   const handleDetectFromPlayhead = useCallback(() => {
     const activeTrack = trackRef.current;
     if (!activeTrack) return;
-    const result = detectBpmAndOffsetAroundTime(activeTrack.audioBuffer, playheadRef.current);
-    const nextBpm = clampBpm(result.bpm);
-    const normalizedOffset = normalizeBeatOffset(result.beatOffsetSec, nextBpm);
-    applyBpm(nextBpm);
-    setDraftOffsetSec(normalizedOffset);
-    showNotice(
-      `Detected ${nextBpm} BPM from ${formatTimecode(result.windowStartSec)}–${formatTimecode(result.windowEndSec)} → 0:00`
-    );
+    if (activeTrack.audioBuffer) {
+      const result = detectBpmAndOffsetAroundTime(activeTrack.audioBuffer, playheadRef.current);
+      const nextBpm = clampBpm(result.bpm);
+      const normalizedOffset = normalizeBeatOffset(result.beatOffsetSec, nextBpm);
+      applyBpm(nextBpm);
+      setDraftOffsetSec(normalizedOffset);
+      showNotice(
+        `Detected ${nextBpm} BPM from ${formatTimecode(result.windowStartSec)}–${formatTimecode(result.windowEndSec)} → 0:00`
+      );
+      return;
+    }
+    const api = getDesktopApi();
+    if (api && activeTrack.localFilePath) {
+      showNotice('Detecting BPM around playhead from disk...');
+      void api.detectBpmFromDisk(activeTrack.localFilePath, playheadRef.current).then((result) => {
+        const nextBpm = clampBpm(result.bpm);
+        const normalizedOffset = normalizeBeatOffset(result.beatOffsetSec, nextBpm);
+        applyBpm(nextBpm);
+        setDraftOffsetSec(normalizedOffset);
+        showNotice(
+          `Detected ${nextBpm} BPM around playhead → ${(normalizedOffset * 1000).toFixed(1)} ms`
+        );
+      });
+    }
   }, [applyBpm, showNotice]);
 
   const handleTapTempo = useCallback(() => {
@@ -701,6 +748,41 @@ export const BeatgridEditorModal: React.FC<BeatgridEditorModalProps> = ({
     }
   }, [track, viewportWidth, duration, visibleStartSec, visibleEndSec, playheadSec, theme]);
 
+  // On Desktop (disk-streamed tracks without in-memory AudioBuffer), stream ONLY the visible window
+  useEffect(() => {
+    if (!track || track.audioBuffer || !track.localFilePath || duration <= 0) {
+      diskPcmRef.current = null;
+      return;
+    }
+
+    const padSec = Math.max(4, (visibleEndSec - visibleStartSec) * 0.5);
+    const reqStart = Math.max(0, Math.floor(visibleStartSec - padSec));
+    const reqEnd = Math.min(duration, Math.ceil(visibleEndSec + padSec));
+    const reqDur = Math.max(1, reqEnd - reqStart);
+
+    const existing = diskPcmRef.current;
+    if (
+      existing &&
+      existing.trackId === track.id &&
+      existing.pcm.startSec <= visibleStartSec + 0.25 &&
+      existing.pcm.startSec + existing.pcm.frameCount / existing.pcm.sampleRate >= visibleEndSec - 0.25
+    ) {
+      return;
+    }
+
+    let cancelled = false;
+    void loadTrackPcmWindow(track, reqStart, reqDur, 44100, true).then((pcm) => {
+      if (!cancelled && pcm) {
+        diskPcmRef.current = { trackId: track.id, pcm };
+        setDiskPcmRev((r) => r + 1);
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [track, duration, visibleStartSec, visibleEndSec]);
+
   // Render high-resolution PCM waveform + interactive beat markers canvas
   useEffect(() => {
     const canvas = waveCanvasRef.current;
@@ -753,12 +835,21 @@ export const BeatgridEditorModal: React.FC<BeatgridEditorModalProps> = ({
       ctx.fillText(secStep < 1 ? formatTimecodeMs(t) : formatTimecode(t), x + 4, RULER_HEIGHT - 10);
     }
 
-    // 4. High-resolution PCM waveform directly from AudioBuffer
+    // 4. High-resolution PCM waveform directly from AudioBuffer or on-demand Desktop PCM window
     const buf = track.audioBuffer;
-    const sampleRate = buf.sampleRate;
-    const totalSamples = buf.length;
-    const ch0 = buf.getChannelData(0);
-    const ch1 = buf.numberOfChannels > 1 ? buf.getChannelData(1) : null;
+    const diskPcm =
+      !buf && diskPcmRef.current && diskPcmRef.current.trackId === track.id
+        ? diskPcmRef.current.pcm
+        : null;
+    const sampleRate = buf ? buf.sampleRate : (diskPcm?.sampleRate ?? track.sampleRate ?? 44100);
+    const totalSamples = buf ? buf.length : (diskPcm?.frameCount ?? 0);
+    const pcmStartSec = buf ? 0 : (diskPcm?.startSec ?? 0);
+    const ch0 = buf ? buf.getChannelData(0) : diskPcm?.left;
+    const ch1 = buf
+      ? buf.numberOfChannels > 1
+        ? buf.getChannelData(1)
+        : null
+      : (diskPcm?.right ?? null);
 
     const drawStartSec = Math.max(0, visibleStartSec);
     const drawEndSec = Math.min(duration, visibleEndSec);
@@ -766,71 +857,95 @@ export const BeatgridEditorModal: React.FC<BeatgridEditorModalProps> = ({
     const xEnd = Math.min(w, Math.ceil(timeToX(drawEndSec)));
 
     if (xEnd > xStart) {
-      const samplesPerPx =
-        ((drawEndSec - drawStartSec) * sampleRate) / Math.max(1, xEnd - xStart);
       const waveCoreColor = hexToRgba(theme.canvas.secondaryBright, 0.82);
       const waveOuterColor = hexToRgba(theme.canvas.secondary, 0.28);
 
-      if (samplesPerPx <= 2) {
-        ctx.beginPath();
-        ctx.strokeStyle = waveCoreColor;
-        ctx.lineWidth = 1.5;
-        let started = false;
-        for (let px = xStart; px <= xEnd; px++) {
-          const sec = visibleStartSec + px / zoomPxPerSec;
-          if (sec < 0 || sec >= duration) continue;
-          const idx = Math.min(totalSamples - 1, Math.max(0, Math.round(sec * sampleRate)));
-          const val = ch1 ? (ch0[idx] + ch1[idx]) * 0.5 : ch0[idx];
-          const clamped = Math.max(-1, Math.min(1, val * verticalGain));
-          const y = midY - clamped * waveHalfH;
-          if (!started) {
-            ctx.moveTo(px, y);
-            started = true;
-          } else {
-            ctx.lineTo(px, y);
+      if (!ch0 || totalSamples === 0) {
+        const peaks = track.waveformPeaks;
+        const pCount = peaks.length;
+        if (pCount > 0 && duration > 0) {
+          ctx.fillStyle = waveCoreColor;
+          for (let px = xStart; px < xEnd; px++) {
+            const sec = visibleStartSec + px / zoomPxPerSec;
+            if (sec < 0 || sec >= duration) continue;
+            const bIdx = Math.min(pCount - 1, Math.max(0, Math.floor((sec / duration) * pCount)));
+            const amp = Math.min(1, peaks[bIdx] * verticalGain);
+            const barH = Math.max(1.5, amp * waveHalfH * 2);
+            ctx.fillRect(px, midY - barH * 0.5, 1, barH);
           }
         }
-        ctx.stroke();
       } else {
-        const maxScanSamples = 320;
-        for (let px = xStart; px < xEnd; px++) {
-          const t0 = visibleStartSec + px / zoomPxPerSec;
-          const t1 = visibleStartSec + (px + 1) / zoomPxPerSec;
-          if (t1 <= 0 || t0 >= duration) continue;
+        const samplesPerPx =
+          ((drawEndSec - drawStartSec) * sampleRate) / Math.max(1, xEnd - xStart);
 
-          const idx0 = Math.max(0, Math.floor(t0 * sampleRate));
-          const idx1 = Math.min(totalSamples - 1, Math.max(idx0, Math.ceil(t1 * sampleRate)));
-          const span = idx1 - idx0 + 1;
-          const stride = span > maxScanSamples ? Math.ceil(span / maxScanSamples) : 1;
-
-          let minV = 0;
-          let maxV = 0;
-          let sumSq = 0;
-          let read = 0;
-          for (let i = idx0; i <= idx1; i += stride) {
-            const v = ch1 ? (ch0[i] + ch1[i]) * 0.5 : ch0[i];
-            if (v < minV) minV = v;
-            if (v > maxV) maxV = v;
-            sumSq += v * v;
-            read++;
+        if (samplesPerPx <= 2) {
+          ctx.beginPath();
+          ctx.strokeStyle = waveCoreColor;
+          ctx.lineWidth = 1.5;
+          let started = false;
+          for (let px = xStart; px <= xEnd; px++) {
+            const sec = visibleStartSec + px / zoomPxPerSec;
+            if (sec < 0 || sec >= duration) continue;
+            const localSec = sec - pcmStartSec;
+            if (localSec < 0) continue;
+            const idx = Math.round(localSec * sampleRate);
+            if (idx < 0 || idx >= totalSamples) continue;
+            const val = ch1 ? (ch0[idx] + ch1[idx]) * 0.5 : ch0[idx];
+            const clamped = Math.max(-1, Math.min(1, val * verticalGain));
+            const y = midY - clamped * waveHalfH;
+            if (!started) {
+              ctx.moveTo(px, y);
+              started = true;
+            } else {
+              ctx.lineTo(px, y);
+            }
           }
+          ctx.stroke();
+        } else {
+          const maxScanSamples = 320;
+          for (let px = xStart; px < xEnd; px++) {
+            const t0 = visibleStartSec + px / zoomPxPerSec;
+            const t1 = visibleStartSec + (px + 1) / zoomPxPerSec;
+            if (t1 <= 0 || t0 >= duration) continue;
 
-          const gMin = Math.max(-1, Math.min(1, minV * verticalGain));
-          const gMax = Math.max(-1, Math.min(1, maxV * verticalGain));
-          const rms = read > 0 ? Math.min(1, Math.sqrt(sumSq / read) * verticalGain) : 0;
+            const idx0 = Math.max(0, Math.floor((t0 - pcmStartSec) * sampleRate));
+            const idx1 = Math.min(
+              totalSamples - 1,
+              Math.max(idx0, Math.ceil((t1 - pcmStartSec) * sampleRate))
+            );
+            if (idx0 >= totalSamples || idx1 < 0) continue;
+            const span = idx1 - idx0 + 1;
+            const stride = span > maxScanSamples ? Math.ceil(span / maxScanSamples) : 1;
 
-          const yTop = midY - gMax * waveHalfH;
-          const yBot = midY - gMin * waveHalfH;
-          const barH = Math.max(1.2, yBot - yTop);
+            let minV = 0;
+            let maxV = 0;
+            let sumSq = 0;
+            let read = 0;
+            for (let i = idx0; i <= idx1; i += stride) {
+              const v = ch1 ? (ch0[i] + ch1[i]) * 0.5 : ch0[i];
+              if (v < minV) minV = v;
+              if (v > maxV) maxV = v;
+              sumSq += v * v;
+              read++;
+            }
 
-          ctx.fillStyle = waveOuterColor;
-          ctx.fillRect(px, yTop, 1, barH);
+            const gMin = Math.max(-1, Math.min(1, minV * verticalGain));
+            const gMax = Math.max(-1, Math.min(1, maxV * verticalGain));
+            const rms = read > 0 ? Math.min(1, Math.sqrt(sumSq / read) * verticalGain) : 0;
 
-          ctx.fillStyle = waveCoreColor;
-          const rmsH = Math.max(1, rms * waveHalfH * 2);
-          ctx.fillRect(px, midY - rmsH * 0.5, 1, rmsH);
-          ctx.fillRect(px, yTop, 1, 1.3);
-          ctx.fillRect(px, yBot - 1.3, 1, 1.3);
+            const yTop = midY - gMax * waveHalfH;
+            const yBot = midY - gMin * waveHalfH;
+            const barH = Math.max(1.2, yBot - yTop);
+
+            ctx.fillStyle = waveOuterColor;
+            ctx.fillRect(px, yTop, 1, barH);
+
+            ctx.fillStyle = waveCoreColor;
+            const rmsH = Math.max(1, rms * waveHalfH * 2);
+            ctx.fillRect(px, midY - rmsH * 0.5, 1, rmsH);
+            ctx.fillRect(px, yTop, 1, 1.3);
+            ctx.fillRect(px, yBot - 1.3, 1, 1.3);
+          }
         }
       }
     }
@@ -957,6 +1072,7 @@ export const BeatgridEditorModal: React.FC<BeatgridEditorModalProps> = ({
     hoverSec,
     playheadSec,
     theme,
+    diskPcmRev,
   ]);
 
   // Helper to locate nearest whole beat marker under a given client X in the waveform

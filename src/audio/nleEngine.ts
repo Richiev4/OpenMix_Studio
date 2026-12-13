@@ -28,6 +28,12 @@ import {
   isWorkletRegistered,
   renderTimeStretchedBuffer,
 } from './timeStretchWorklet';
+import {
+  clearPcmWindowCache,
+  getDesktopApi,
+  loadTrackPcmWindow,
+  pcmWindowToAudioBuffer,
+} from '../platform/desktopBridge';
 
 export function createImpulseResponse(
   ctx: BaseAudioContext,
@@ -340,19 +346,23 @@ function getStretchedClipBuffer(
   project: NleProjectState,
   persistToCache = true
 ): { buffer: AudioBuffer; isPreStretched: boolean } {
+  if (!asset.audioBuffer) {
+    throw new Error(`Track "${asset.name}" is disk-streamed and has no in-memory AudioBuffer.`);
+  }
+  const sourceBuffer = asset.audioBuffer;
   const canStretchToMap = clip.stretchToMasterBpm && asset.bpm > 0;
   const clipEndSec = clip.startSec + clip.durationSec;
 
   if (!canStretchToMap) {
     if (Math.abs(clip.pitchSemitones) <= 0.01) {
-      return { buffer: asset.audioBuffer, isPreStretched: false };
+      return { buffer: sourceBuffer, isPreStretched: false };
     }
     const cacheKey = `${asset.id}_1.0000_${clip.pitchSemitones.toFixed(2)}_${clip.offsetSec.toFixed(3)}_${clip.durationSec.toFixed(3)}`;
     const cached = getCachedStretchBuffer(cacheKey);
     if (cached) return { buffer: cached, isPreStretched: true };
 
     const stretched = renderTimeStretchedBuffer(
-      asset.audioBuffer,
+      sourceBuffer,
       1.0,
       clip.pitchSemitones,
       true,
@@ -372,7 +382,7 @@ function getStretchedClipBuffer(
     const needsStretch =
       Math.abs(tempoRatio - 1) > 0.0001 || Math.abs(clip.pitchSemitones) > 0.01;
     if (!needsStretch) {
-      return { buffer: asset.audioBuffer, isPreStretched: false };
+      return { buffer: sourceBuffer, isPreStretched: false };
     }
 
     const cacheKey = `${asset.id}_${tempoRatio.toFixed(4)}_kl${keyLock ? 1 : 0}_${clip.pitchSemitones.toFixed(2)}_${clip.offsetSec.toFixed(3)}_${clip.durationSec.toFixed(3)}`;
@@ -380,7 +390,7 @@ function getStretchedClipBuffer(
     if (cached) return { buffer: cached, isPreStretched: true };
 
     const stretched = renderTimeStretchedBuffer(
-      asset.audioBuffer,
+      sourceBuffer,
       tempoRatio,
       clip.pitchSemitones,
       keyLock,
@@ -404,7 +414,7 @@ function getStretchedClipBuffer(
     asset.bpm
   );
   const stretched = renderTimeStretchedBuffer(
-    asset.audioBuffer,
+    sourceBuffer,
     nominalTempoRatio,
     clip.pitchSemitones,
     keyLock,
@@ -1064,8 +1074,12 @@ function connectClipEffectsAndFades(
 }
 
 /**
- * Schedules a clip for real-time playback using either a direct AudioBufferSourceNode
- * (unity tempo/pitch) or a real-time TimeStretchProcessor AudioWorkletNode (non-blocking).
+ * Schedules a clip for real-time playback:
+ *  - On Desktop (disk-streamed without `asset.audioBuffer`):
+ *      * Unstretched clips stream straight from disk via `media://` + HTML5 `<audio>` + `MediaElementAudioSourceNode`.
+ *      * Time-stretched / pitch-shifted clips stream ONLY the active play window from disk via FFmpeg IPC
+ *        into the real-time `TimeStretchProcessor` AudioWorkletNode and free it immediately on retire.
+ *  - On Web (with `asset.audioBuffer`): uses the existing zero-latency `AudioBufferSourceNode` / worklet path.
  */
 function scheduleLiveClipOnTrack(
   ctx: AudioContext,
@@ -1086,60 +1100,190 @@ function scheduleLiveClipOnTrack(
   const effectiveTimelineStart = Math.max(playbackStartSec, clip.startSec);
 
   const stretchInfo = analyzeClipStretchRequirement(clip, asset, project);
+  const hasSpeedLane = Boolean(track.automationLanes.speed?.points.length);
+  const isDiskStreamed = !asset.audioBuffer;
 
+  // --- Path 1: Unity-tempo / unstretched clip ---
   if (!stretchInfo.needsWorklet || !isWorkletRegistered(ctx)) {
-    const source = ctx.createBufferSource();
-    source.buffer = asset.audioBuffer;
+    const bufferOffset = clip.offsetSec + startOffsetOnTimeline;
+    const totalDur = asset.audioBuffer ? asset.audioBuffer.duration : asset.duration;
+    if (bufferOffset >= totalDur) return null;
+    const safeDur = Math.min(playDuration, totalDur - bufferOffset);
 
-    const speedLane = track.automationLanes.speed;
-    if (speedLane && speedLane.points.length > 0) {
-      scheduleAutomationLane(
-        source.playbackRate,
-        speedLane,
-        'speed',
+    // Desktop disk-based streaming via `media://` + HTML5 <audio> -> MediaElementAudioSourceNode
+    if (isDiskStreamed && asset.mediaUrl && !hasSpeedLane) {
+      const audioEl = new Audio();
+      audioEl.crossOrigin = 'anonymous';
+      audioEl.preload = 'auto';
+      audioEl.src = asset.mediaUrl;
+      audioEl.preservesPitch = project.keyLock ?? true;
+      audioEl.playbackRate = 1.0;
+
+      const mediaSource = ctx.createMediaElementSource(audioEl);
+      const gateGain = ctx.createGain();
+      const gateEnd = when + safeDur;
+      const nowFloor = Math.max(0, ctx.currentTime);
+      if (when > nowFloor + 0.005) {
+        gateGain.gain.setValueAtTime(0, 0);
+        gateGain.gain.setValueAtTime(1, when);
+      } else {
+        gateGain.gain.value = 1;
+      }
+      gateGain.gain.setValueAtTime(1, Math.max(when, gateEnd - 0.004));
+      gateGain.gain.linearRampToValueAtTime(0, gateEnd);
+
+      mediaSource.connect(gateGain);
+
+      const { clipGain, clipBassEq } = connectClipEffectsAndFades(
+        ctx,
+        gateGain,
+        clip,
+        trackInput,
         playbackStartSec,
-        ctxStartTime,
-        clipEnd
+        ctxStartTime
       );
+
+      let stopped = false;
+      let startTimer: number | null = null;
+      let endTimer: number | null = null;
+
+      const beginMediaPlayback = () => {
+        if (stopped) return;
+        const driftSec = Math.max(0, ctx.currentTime - when);
+        const targetOffset = Math.min(totalDur - 0.02, bufferOffset + driftSec);
+        try {
+          if (Math.abs(audioEl.currentTime - targetOffset) > 0.025) {
+            audioEl.currentTime = Math.max(0, targetOffset);
+          }
+        } catch {
+          // Seek will apply once metadata finishes loading
+        }
+        void audioEl.play().catch(() => {
+          // Ignore abort if stopped mid-load
+        });
+      };
+
+      const seekInitial = () => {
+        if (stopped) return;
+        try {
+          audioEl.currentTime = Math.max(0, bufferOffset);
+        } catch {
+          // Ignore
+        }
+      };
+      audioEl.addEventListener('loadedmetadata', seekInitial, { once: true });
+
+      const delayMs = Math.max(0, (when - ctx.currentTime) * 1000);
+      if (delayMs <= 16) {
+        if (audioEl.readyState >= 1) {
+          beginMediaPlayback();
+        } else {
+          audioEl.addEventListener('canplay', beginMediaPlayback, { once: true });
+        }
+      } else {
+        startTimer = window.setTimeout(() => {
+          startTimer = null;
+          if (audioEl.readyState >= 1) {
+            beginMediaPlayback();
+          } else {
+            audioEl.addEventListener('canplay', beginMediaPlayback, { once: true });
+          }
+        }, Math.max(0, delayMs - 10));
+      }
+
+      const stopDelayMs = Math.max(50, (gateEnd - ctx.currentTime) * 1000 + 80);
+      endTimer = window.setTimeout(() => {
+        endTimer = null;
+        if (!stopped) {
+          audioEl.pause();
+        }
+      }, stopDelayMs);
+
+      return {
+        clipId: clip.id,
+        clipGain,
+        clipBassEq,
+        endTimelineSec: clipEnd,
+        stop: () => {
+          stopped = true;
+          if (startTimer !== null) {
+            window.clearTimeout(startTimer);
+            startTimer = null;
+          }
+          if (endTimer !== null) {
+            window.clearTimeout(endTimer);
+            endTimer = null;
+          }
+          try {
+            audioEl.pause();
+            audioEl.removeAttribute('src');
+            audioEl.load();
+          } catch {
+            // Ignore cleanup errors
+          }
+          try {
+            mediaSource.disconnect();
+            gateGain.disconnect();
+          } catch {
+            // Ignore already-disconnected nodes
+          }
+        },
+      };
     }
 
-    const bufferOffset = clip.offsetSec + startOffsetOnTimeline;
-    if (bufferOffset >= asset.audioBuffer.duration) return null;
-    const safeDur = Math.min(playDuration, asset.audioBuffer.duration - bufferOffset);
+    if (asset.audioBuffer) {
+      const source = ctx.createBufferSource();
+      source.buffer = asset.audioBuffer;
 
-    const { clipGain, clipBassEq } = connectClipEffectsAndFades(
-      ctx,
-      source,
-      clip,
-      trackInput,
-      playbackStartSec,
-      ctxStartTime
-    );
-    source.start(when, bufferOffset, safeDur);
+      const speedLane = track.automationLanes.speed;
+      if (speedLane && speedLane.points.length > 0) {
+        scheduleAutomationLane(
+          source.playbackRate,
+          speedLane,
+          'speed',
+          playbackStartSec,
+          ctxStartTime,
+          clipEnd
+        );
+      }
 
-    return {
-      clipId: clip.id,
-      clipGain,
-      clipBassEq,
-      endTimelineSec: clipEnd,
-      stop: () => {
-        try {
-          source.stop();
-          source.disconnect();
-        } catch {
-          // Ignore already-stopped sources
-        }
-      },
-    };
+      const { clipGain, clipBassEq } = connectClipEffectsAndFades(
+        ctx,
+        source,
+        clip,
+        trackInput,
+        playbackStartSec,
+        ctxStartTime
+      );
+      source.start(when, bufferOffset, safeDur);
+
+      return {
+        clipId: clip.id,
+        clipGain,
+        clipBassEq,
+        endTimelineSec: clipEnd,
+        stop: () => {
+          try {
+            source.stop();
+            source.disconnect();
+          } catch {
+            // Ignore already-stopped sources
+          }
+        },
+      };
+    }
+    // If disk-streamed clip has a speed automation lane, fall through to the windowed AudioWorklet below
   }
 
-  const sr = asset.audioBuffer.sampleRate;
+  // --- Path 2: Real-time Phase-Locked Time-Stretch / Pitch / Speed Automation Worklet ---
+  const sr = asset.audioBuffer ? asset.audioBuffer.sampleRate : ctx.sampleRate || 44100;
+  const totalDur = asset.audioBuffer ? asset.audioBuffer.duration : asset.duration;
   const consumedSrcSec =
     clip.stretchToMasterBpm && asset.bpm > 0
       ? integrateClipSourceOffsetSec(project, clip.startSec, startOffsetOnTimeline, asset.bpm)
       : startOffsetOnTimeline;
   const sourceStartSec = clip.offsetSec + consumedSrcSec;
-  if (sourceStartSec >= asset.audioBuffer.duration - 0.005) return null;
+  if (sourceStartSec >= totalDur - 0.005) return null;
 
   const loopBoundedPlayDuration =
     project.loopEnabled &&
@@ -1157,19 +1301,8 @@ function scheduleLiveClipOnTrack(
           asset.bpm
         )
       : loopBoundedPlayDuration;
-  const hasSpeedLane = Boolean(track.automationLanes.speed?.points.length);
   const speedMargin = hasSpeedLane ? 1.3 : 1.05;
 
-  const exactStartSample = Math.max(0, sourceStartSec * sr);
-  const absStartSample = Math.floor(exactStartSample);
-  const sliceStart = Math.max(0, absStartSample - 4096);
-  const sliceEnd = Math.min(
-    asset.audioBuffer.length,
-    absStartSample + Math.ceil(expectedSrcDur * speedMargin * sr) + 8192
-  );
-  if (sliceEnd <= absStartSample + 64) return null;
-
-  const localStartSample = exactStartSample - sliceStart;
   const workletNode = new AudioWorkletNode(ctx, 'time-stretch-processor', {
     numberOfInputs: 0,
     numberOfOutputs: 1,
@@ -1227,29 +1360,89 @@ function scheduleLiveClipOnTrack(
     ctxStartTime
   );
 
-  const left = new Float32Array(asset.audioBuffer.getChannelData(0).subarray(sliceStart, sliceEnd));
-  const hasStereo = asset.audioBuffer.numberOfChannels > 1;
-  const right = hasStereo
-    ? new Float32Array(asset.audioBuffer.getChannelData(1).subarray(sliceStart, sliceEnd))
-    : null;
-  const transfer: Transferable[] = right ? [left.buffer, right.buffer] : [left.buffer];
+  let retired = false;
 
-  workletNode.port.postMessage(
-    {
-      type: 'load',
-      left,
-      right: right ?? left,
-      sampleRate: sr,
-      startSample: localStartSample,
-      startCtxTime: when,
-      durationSec: playDuration,
-      keyLock: project.keyLock ?? true,
-      useAudioParams: true,
-      autoRetire: true,
-      autoPlay: true,
-    },
-    transfer
-  );
+  if (asset.audioBuffer) {
+    const exactStartSample = Math.max(0, sourceStartSec * sr);
+    const absStartSample = Math.floor(exactStartSample);
+    const sliceStart = Math.max(0, absStartSample - 4096);
+    const sliceEnd = Math.min(
+      asset.audioBuffer.length,
+      absStartSample + Math.ceil(expectedSrcDur * speedMargin * sr) + 8192
+    );
+    if (sliceEnd <= absStartSample + 64) {
+      try {
+        workletNode.port.postMessage({ type: 'retire' });
+        workletNode.disconnect();
+      } catch {
+        // Ignore
+      }
+      return null;
+    }
+
+    const localStartSample = exactStartSample - sliceStart;
+    const left = new Float32Array(asset.audioBuffer.getChannelData(0).subarray(sliceStart, sliceEnd));
+    const hasStereo = asset.audioBuffer.numberOfChannels > 1;
+    const right = hasStereo
+      ? new Float32Array(asset.audioBuffer.getChannelData(1).subarray(sliceStart, sliceEnd))
+      : null;
+    const transfer: Transferable[] = right ? [left.buffer, right.buffer] : [left.buffer];
+
+    workletNode.port.postMessage(
+      {
+        type: 'load',
+        left,
+        right: right ?? left,
+        sampleRate: sr,
+        startSample: localStartSample,
+        startCtxTime: when,
+        durationSec: playDuration,
+        keyLock: project.keyLock ?? true,
+        useAudioParams: true,
+        autoRetire: true,
+        autoPlay: true,
+      },
+      transfer
+    );
+  } else if (asset.localFilePath) {
+    // Desktop disk-streamed window: decode ONLY this clip's active play span via fast-seeking FFmpeg
+    const prePadSec = 0.12;
+    const winStartSec = Math.max(0, sourceStartSec - prePadSec);
+    const winDurSec = Math.min(
+      Math.max(0.25, totalDur - winStartSec),
+      expectedSrcDur * speedMargin + prePadSec + 0.35
+    );
+
+    void loadTrackPcmWindow(asset, winStartSec, winDurSec, sr, true).then((pcm) => {
+      if (retired || !pcm || pcm.frameCount <= 64) return;
+      const localStartSample = Math.max(0, (sourceStartSec - pcm.startSec) * pcm.sampleRate);
+      // Clone arrays so the bounded LRU cache stays intact while transferring ownership to worklet
+      const left = new Float32Array(pcm.left);
+      const right = new Float32Array(pcm.right);
+      try {
+        workletNode.port.postMessage(
+          {
+            type: 'load',
+            left,
+            right,
+            sampleRate: pcm.sampleRate,
+            startSample: localStartSample,
+            startCtxTime: when,
+            durationSec: playDuration,
+            keyLock: project.keyLock ?? true,
+            useAudioParams: true,
+            autoRetire: true,
+            autoPlay: true,
+          },
+          [left.buffer, right.buffer]
+        );
+      } catch {
+        // Ignore if retired before delivery
+      }
+    });
+  } else {
+    return null;
+  }
 
   return {
     clipId: clip.id,
@@ -1257,6 +1450,7 @@ function scheduleLiveClipOnTrack(
     clipBassEq,
     endTimelineSec: clipEnd,
     stop: () => {
+      retired = true;
       try {
         workletNode.port.postMessage({ type: 'retire' });
         workletNode.port.onmessage = null;
@@ -1387,6 +1581,7 @@ export class NlePlaybackEngine {
   private isPlaying = false;
 
   private previewSource: AudioBufferSourceNode | null = null;
+  private previewAudioEl: HTMLAudioElement | null = null;
   private previewTrackId: string | null = null;
   private previewStartCtxTime = 0;
   private previewStartOffsetSec = 0;
@@ -1764,18 +1959,64 @@ export class NlePlaybackEngine {
   }
 
   /**
-   * Plays a playlist track's raw AudioBuffer directly to ctx.destination with zero EQ,
-   * filters, effects, limiting, or tempo stretching.
+   * Plays a playlist track's raw audio directly with zero EQ, filters, effects,
+   * limiting, or tempo stretching. On Desktop, streams directly from disk via `media://`.
    */
   public playPreview(asset: TrackAsset, offsetSec = 0, onEnded?: () => void): void {
     this.stop();
     this.stopPreview();
 
-    const ctx = this.getContext();
     const sessionId = ++this.previewSessionId;
-    const duration = asset.audioBuffer.duration;
+    const duration = asset.audioBuffer ? asset.audioBuffer.duration : asset.duration;
     const safeOffset = Math.max(0, Math.min(offsetSec, Math.max(0, duration - 0.05)));
 
+    // Desktop disk-streaming preview via `media://` (zero RAM decoding)
+    if (!asset.audioBuffer && asset.mediaUrl) {
+      const audioEl = new Audio();
+      audioEl.crossOrigin = 'anonymous';
+      audioEl.preload = 'auto';
+      audioEl.src = asset.mediaUrl;
+
+      audioEl.onended = () => {
+        if (this.previewSessionId !== sessionId) return;
+        this.previewAudioEl = null;
+        this.previewTrackId = null;
+        this.previewStartCtxTime = 0;
+        this.previewStartOffsetSec = 0;
+        this.previewDurationSec = 0;
+        onEnded?.();
+      };
+
+      const startAtOffset = () => {
+        if (this.previewSessionId !== sessionId) return;
+        try {
+          if (safeOffset > 0.01) {
+            audioEl.currentTime = safeOffset;
+          }
+        } catch {
+          // Ignore seek errors before metadata
+        }
+        void audioEl.play().catch(() => {
+          // Ignore play interruption
+        });
+      };
+
+      if (audioEl.readyState >= 1) {
+        startAtOffset();
+      } else {
+        audioEl.addEventListener('loadedmetadata', startAtOffset, { once: true });
+      }
+
+      this.previewAudioEl = audioEl;
+      this.previewTrackId = asset.id;
+      this.previewStartOffsetSec = safeOffset;
+      this.previewDurationSec = duration;
+      return;
+    }
+
+    if (!asset.audioBuffer) return;
+
+    const ctx = this.getContext();
     const source = ctx.createBufferSource();
     source.buffer = asset.audioBuffer;
     source.connect(ctx.destination);
@@ -1806,6 +2047,18 @@ export class NlePlaybackEngine {
 
   public stopPreview(): void {
     this.previewSessionId += 1;
+    if (this.previewAudioEl) {
+      const el = this.previewAudioEl;
+      this.previewAudioEl = null;
+      el.onended = null;
+      try {
+        el.pause();
+        el.removeAttribute('src');
+        el.load();
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
     if (this.previewSource) {
       const src = this.previewSource;
       this.previewSource = null;
@@ -1824,7 +2077,14 @@ export class NlePlaybackEngine {
   }
 
   public getPreviewPositionSec(): number {
-    if (!this.previewSource || !this.ctx || !this.previewTrackId) return 0;
+    if (!this.previewTrackId) return 0;
+    if (this.previewAudioEl) {
+      const pos = Number.isFinite(this.previewAudioEl.currentTime)
+        ? this.previewAudioEl.currentTime
+        : this.previewStartOffsetSec;
+      return Math.min(this.previewDurationSec, Math.max(0, pos));
+    }
+    if (!this.previewSource || !this.ctx) return 0;
     const elapsed = Math.max(0, this.ctx.currentTime - this.previewStartCtxTime);
     return Math.min(this.previewDurationSec, this.previewStartOffsetSec + elapsed);
   }
@@ -1920,6 +2180,215 @@ export async function renderNleMixdown(
   const rendered = await offlineCtx.startRendering();
   onProgress?.(0.95);
   return rendered;
+}
+
+/**
+ * Disk-based chunked mixdown renderer for the Electron desktop app.
+ * Renders the full NLE timeline in overlapping 30-second slices (with a 2.5s pre-roll so
+ * reverb/delay tails, EQ filters, and master limiting are 100% seamless at boundaries) and
+ * streams raw interleaved Float32 stereo PCM directly to the Node.js / bundled FFmpeg backend.
+ * Keeps RAM flat (~100-200 MB) even for 2-5+ hour WAV/MP3/AAC/WebM exports.
+ */
+export async function renderNleMixdownChunkedToDesktop(params: {
+  project: NleProjectState;
+  assetsMap: Map<string, TrackAsset>;
+  sessionId: string;
+  sampleRate?: number;
+  onRenderProgress?: (pct: number) => void;
+  isCancelled?: () => boolean;
+}): Promise<void> {
+  const { project, assetsMap, sessionId, onRenderProgress, isCancelled } = params;
+  const api = getDesktopApi();
+  if (!api) {
+    throw new Error('Desktop export backend is unavailable.');
+  }
+
+  const mixDuration = getProjectMixDuration(project);
+  if (mixDuration <= 0.05) {
+    throw new Error(
+      'Timeline is empty. Drag at least one track onto a timeline lane before exporting.'
+    );
+  }
+
+  clearStretchBufferCache();
+  clearPcmWindowCache();
+
+  const sampleRate = params.sampleRate ?? 44100;
+  const tailSec = 1.2;
+  const totalDurationSec = mixDuration + tailSec;
+  const CHUNK_SEC = 30;
+  const PREROLL_SEC = 2.5;
+  const hasSolo = project.tracks.some((t) => t.soloed);
+  const keyLock = project.keyLock ?? true;
+
+  const totalChunks = Math.max(1, Math.ceil(totalDurationSec / CHUNK_SEC));
+
+  for (let chunkIdx = 0; chunkIdx < totalChunks; chunkIdx++) {
+    if (isCancelled?.()) {
+      throw new Error('Export cancelled.');
+    }
+
+    const chunkStart = chunkIdx * CHUNK_SEC;
+    const chunkEnd = Math.min(totalDurationSec, chunkStart + CHUNK_SEC);
+    const renderStart = chunkIdx === 0 ? 0 : Math.max(0, chunkStart - PREROLL_SEC);
+    const renderEnd = chunkEnd;
+
+    const prerollSamples = Math.round((chunkStart - renderStart) * sampleRate);
+    const keepSamples = Math.max(1, Math.round((chunkEnd - chunkStart) * sampleRate));
+    const totalRenderSamples = prerollSamples + keepSamples;
+
+    const offlineCtx = new OfflineAudioContext(2, totalRenderSamples, sampleRate);
+    const reverbImpulse = createImpulseResponse(offlineCtx, 1.8, 2.5);
+
+    const masterGain = offlineCtx.createGain();
+    masterGain.gain.value = clampMasterVolume(project.masterVolume ?? 0.94);
+    const limiter = offlineCtx.createDynamicsCompressor();
+    limiter.threshold.value = -1.0;
+    limiter.knee.value = 0;
+    limiter.ratio.value = 20;
+    limiter.attack.value = 0.002;
+    limiter.release.value = 0.06;
+    masterGain.connect(limiter);
+    limiter.connect(offlineCtx.destination);
+
+    for (const track of project.tracks) {
+      const audible = hasSolo ? track.soloed && !track.muted : !track.muted;
+      if (!audible) continue;
+
+      const overlappingClips = track.clips.filter((clip) => {
+        const clipEnd = clip.startSec + clip.durationSec;
+        return clipEnd > renderStart && clip.startSec < renderEnd;
+      });
+      if (overlappingClips.length === 0) continue;
+
+      const chain = buildTrackChain(
+        offlineCtx,
+        track,
+        masterGain,
+        reverbImpulse,
+        renderStart,
+        0,
+        renderEnd + 1
+      );
+
+      const speedLane = track.automationLanes.speed;
+      const hasSpeedLane = Boolean(speedLane && speedLane.points.length > 0);
+      const speedMargin = hasSpeedLane ? 1.3 : 1.05;
+
+      for (const clip of overlappingClips) {
+        const asset = assetsMap.get(clip.trackAssetId);
+        if (!asset) continue;
+
+        const clipEnd = clip.startSec + clip.durationSec;
+        const segTimelineStart = Math.max(clip.startSec, renderStart);
+        const segTimelineEnd = Math.min(clipEnd, renderEnd);
+        const segDur = segTimelineEnd - segTimelineStart;
+        if (segDur <= 0.002) continue;
+
+        const canStretchToMap = clip.stretchToMasterBpm && asset.bpm > 0;
+        const localStart = segTimelineStart - clip.startSec;
+        const consumedSrc = canStretchToMap
+          ? integrateClipSourceOffsetSec(project, clip.startSec, localStart, asset.bpm)
+          : localStart;
+        const neededSrcStart = clip.offsetSec + consumedSrc;
+        if (neededSrcStart >= asset.duration - 0.002) continue;
+
+        const expectedSrcDur = canStretchToMap
+          ? integrateClipSourceOffsetSec(project, segTimelineStart, segDur, asset.bpm)
+          : segDur;
+
+        const padBefore = 0.35;
+        const padAfter = 0.5;
+        const winStart = Math.max(0, neededSrcStart - padBefore);
+        const winDur = Math.min(
+          Math.max(0.1, asset.duration - winStart),
+          expectedSrcDur * speedMargin + padBefore + padAfter
+        );
+
+        const pcm = await loadTrackPcmWindow(asset, winStart, winDur, sampleRate, false);
+        if (!pcm || pcm.frameCount <= 0) continue;
+
+        const winBuf = pcmWindowToAudioBuffer(offlineCtx, pcm);
+        const localWinOffset = Math.max(0, neededSrcStart - pcm.startSec);
+
+        const stretchInfo = analyzeClipStretchRequirement(clip, asset, project);
+        let sourceBuf = winBuf;
+        let sourceStartOffset = localWinOffset;
+
+        if (stretchInfo.needsWorklet) {
+          if (!stretchInfo.isVariableTempo) {
+            sourceBuf = renderTimeStretchedBuffer(
+              winBuf,
+              stretchInfo.constantTempoRatio,
+              clip.pitchSemitones,
+              keyLock,
+              localWinOffset,
+              segDur
+            );
+          } else {
+            const nominalRatio = getEffectiveBpmRatio(
+              evaluateBpmAt(project, segTimelineStart),
+              asset.bpm
+            );
+            sourceBuf = renderTimeStretchedBuffer(
+              winBuf,
+              nominalRatio,
+              clip.pitchSemitones,
+              keyLock,
+              localWinOffset,
+              segDur,
+              (outSec) =>
+                getEffectiveBpmRatio(evaluateBpmAt(project, segTimelineStart + outSec), asset.bpm)
+            );
+          }
+          sourceStartOffset = 0;
+        }
+
+        if (sourceStartOffset >= sourceBuf.duration) continue;
+        const safeDur = Math.min(segDur, sourceBuf.duration - sourceStartOffset);
+        if (safeDur <= 0.001) continue;
+
+        const source = offlineCtx.createBufferSource();
+        source.buffer = sourceBuf;
+
+        if (hasSpeedLane && speedLane) {
+          scheduleAutomationLane(
+            source.playbackRate,
+            speedLane,
+            'speed',
+            renderStart,
+            0,
+            renderEnd
+          );
+        }
+
+        connectClipEffectsAndFades(offlineCtx, source, clip, chain.input, renderStart, 0);
+        const when = Math.max(0, segTimelineStart - renderStart);
+        source.start(when, sourceStartOffset, safeDur);
+      }
+    }
+
+    const rendered = await offlineCtx.startRendering();
+    const chL = rendered.getChannelData(0);
+    const chR = rendered.numberOfChannels > 1 ? rendered.getChannelData(1) : chL;
+
+    const interleaved = new Float32Array(keepSamples * 2);
+    for (let i = 0; i < keepSamples; i++) {
+      const idx = prerollSamples + i;
+      interleaved[i * 2] = idx < chL.length ? chL[idx] : 0;
+      interleaved[i * 2 + 1] = idx < chR.length ? chR[idx] : 0;
+    }
+
+    await api.writeExportChunk(
+      sessionId,
+      new Uint8Array(interleaved.buffer, interleaved.byteOffset, interleaved.byteLength)
+    );
+
+    onRenderProgress?.(Math.min(1, (chunkIdx + 1) / totalChunks));
+
+    // Yield briefly between chunks so UI progress bar stays silky smooth
+    await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
+  }
 }
 
 export const nleEngine = new NlePlaybackEngine();

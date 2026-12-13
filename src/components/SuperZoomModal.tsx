@@ -16,7 +16,8 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import { autoAlignOverlapShiftSec, formatTimecode } from '../audio/analysis';
+import { autoAlignOverlapShiftSecAsync, formatTimecode } from '../audio/analysis';
+import { loadTrackPcmWindow, type PcmWindowData } from '../platform/desktopBridge';
 import {
   evaluateBpmAt,
   getBarAndBeatAt,
@@ -189,6 +190,73 @@ const HighResTrackCanvas: React.FC<HighResTrackCanvasProps> = React.memo(({
 }) => {
   const { theme } = useTheme();
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const pcmCacheRef = useRef<Map<string, PcmWindowData>>(new Map());
+  const [pcmRev, setPcmRev] = useState(0);
+
+  // On Desktop (disk-streamed tracks without in-memory AudioBuffer), load ONLY the visible clip window
+  useEffect(() => {
+    let cancelled = false;
+    const tempoSrc = { masterBpm, tempoPoints };
+    const hasTempoPoints = tempoPoints.length > 0;
+    const needed: Array<{ key: string; asset: TrackAsset; startSec: number; durSec: number }> = [];
+
+    for (const clip of track.clips) {
+      const clipEndSec = clip.startSec + clip.durationSec;
+      if (clipEndSec <= visibleStartSec || clip.startSec >= visibleEndSec) continue;
+      const asset = assetsMap.get(clip.trackAssetId);
+      if (!asset || asset.audioBuffer || !asset.localFilePath) continue;
+
+      const canStretch = clip.stretchToMasterBpm && asset.bpm > 0;
+      const hasTempoMap = canStretch && hasTempoPoints;
+      const constRatio = canStretch ? getEffectiveBpmRatio(masterBpm, asset.bpm) : 1;
+      const timelineToSourceSec = (tSec: number): number => {
+        const localOutSec = tSec - clip.startSec;
+        const srcDelta = hasTempoMap
+          ? integrateClipSourceOffsetSec(tempoSrc, clip.startSec, localOutSec, asset.bpm)
+          : localOutSec * constRatio;
+        return clip.offsetSec + srcDelta;
+      };
+
+      const drawStartSec = Math.max(clip.startSec, visibleStartSec);
+      const drawEndSec = Math.min(clipEndSec, visibleEndSec);
+      const srcStart = Math.max(0, Math.floor(timelineToSourceSec(drawStartSec) - 2));
+      const srcEnd = Math.min(asset.duration, Math.ceil(timelineToSourceSec(drawEndSec) + 2));
+      const durSec = Math.max(0.5, srcEnd - srcStart);
+      const existing = pcmCacheRef.current.get(clip.id);
+      if (
+        existing &&
+        existing.startSec <= srcStart + 0.5 &&
+        existing.startSec + existing.frameCount / existing.sampleRate >= srcEnd - 0.5
+      ) {
+        continue;
+      }
+      needed.push({ key: clip.id, asset, startSec: srcStart, durSec });
+    }
+
+    if (needed.length === 0) return;
+
+    void Promise.all(
+      needed.map(async (req) => {
+        const pcm = await loadTrackPcmWindow(req.asset, req.startSec, req.durSec, 44100, true);
+        if (!cancelled && pcm) {
+          pcmCacheRef.current.set(req.key, pcm);
+        }
+      })
+    ).then(() => {
+      if (!cancelled) setPcmRev((r) => r + 1);
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [track.clips, assetsMap, visibleStartSec, visibleEndSec, masterBpm, tempoPoints]);
+
+  useEffect(() => {
+    const cache = pcmCacheRef.current;
+    return () => {
+      cache.clear();
+    };
+  }, []);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -294,12 +362,18 @@ const HighResTrackCanvas: React.FC<HighResTrackCanvasProps> = React.memo(({
         : asset.bpm;
 
       const buf = asset.audioBuffer;
-      const sampleRate = buf.sampleRate;
-      const totalSamples = buf.length;
-      const ch0 = buf.getChannelData(0);
-      const ch1 = buf.numberOfChannels > 1 ? buf.getChannelData(1) : null;
+      const diskPcm = !buf ? pcmCacheRef.current.get(clip.id) : undefined;
+      const sampleRate = buf ? buf.sampleRate : (diskPcm?.sampleRate ?? asset.sampleRate ?? 44100);
+      const totalSamples = buf ? buf.length : (diskPcm?.frameCount ?? 0);
+      const pcmStartSec = buf ? 0 : (diskPcm?.startSec ?? 0);
+      const ch0 = buf ? buf.getChannelData(0) : diskPcm?.left;
+      const ch1 = buf
+        ? buf.numberOfChannels > 1
+          ? buf.getChannelData(1)
+          : null
+        : (diskPcm?.right ?? null);
 
-      // Render high-res min/max waveform column-by-column directly from AudioBuffer
+      // Render high-res min/max waveform column-by-column directly from AudioBuffer or on-demand PCM window
       const fillColor = hexToRgba(trackAccentColor, isSelected ? 0.85 : 0.65);
       const rmsColor = hexToRgba(trackAccentColor, isSelected ? 0.35 : 0.22);
 
@@ -312,78 +386,103 @@ const HighResTrackCanvas: React.FC<HighResTrackCanvasProps> = React.memo(({
         return clip.offsetSec + srcDelta;
       };
 
-      const avgSamplesPerPx =
-        ((timelineToSourceSec(drawEndSec) - timelineToSourceSec(drawStartSec)) * sampleRate) /
-        Math.max(1, xEnd - xStart);
-
-      // Ultra-zoom polyline mode when < 2 samples per pixel
-      if (avgSamplesPerPx <= 2) {
-        ctx.beginPath();
-        ctx.strokeStyle = fillColor;
-        ctx.lineWidth = 1.5;
-        let started = false;
-        for (let px = xStart; px <= xEnd; px++) {
-          const tSec = visibleStartSec + px / zoomPxPerSec;
-          const srcSec = timelineToSourceSec(tSec);
-          if (srcSec < 0 || srcSec >= asset.duration) continue;
-          const sIdx = Math.min(totalSamples - 1, Math.max(0, Math.round(srcSec * sampleRate)));
-          const val = ch1 ? (ch0[sIdx] + ch1[sIdx]) * 0.5 : ch0[sIdx];
-          const clamped = Math.max(-1, Math.min(1, val * verticalGain));
-          const y = midY - clamped * waveHalfH;
-          if (!started) {
-            ctx.moveTo(px, y);
-            started = true;
-          } else {
-            ctx.lineTo(px, y);
+      if (!ch0 || totalSamples === 0) {
+        // Immediate smooth fallback to cached waveformPeaks while Desktop PCM window streams in
+        const peaks = asset.waveformPeaks;
+        const peakLen = peaks.length;
+        if (peakLen > 0 && asset.duration > 0) {
+          ctx.fillStyle = fillColor;
+          for (let px = xStart; px < xEnd; px++) {
+            const tSec = visibleStartSec + px / zoomPxPerSec;
+            const srcSec = timelineToSourceSec(tSec);
+            if (srcSec < 0 || srcSec >= asset.duration) continue;
+            const bIdx = Math.min(peakLen - 1, Math.max(0, Math.floor((srcSec / asset.duration) * peakLen)));
+            const amp = Math.min(1, peaks[bIdx] * verticalGain);
+            const barH = Math.max(1.5, amp * waveHalfH * 2);
+            ctx.fillRect(px, midY - barH * 0.5, 1, barH);
           }
         }
-        ctx.stroke();
       } else {
-        // High-precision peak & RMS envelope per pixel column
-        const maxScanSamples = 320;
-        for (let px = xStart; px < xEnd; px++) {
-          const t0 = visibleStartSec + px / zoomPxPerSec;
-          const t1 = visibleStartSec + (px + 1) / zoomPxPerSec;
-          const s0 = timelineToSourceSec(t0);
-          const s1 = timelineToSourceSec(t1);
-          if (s1 <= 0 || s0 >= asset.duration) continue;
+        const avgSamplesPerPx =
+          ((timelineToSourceSec(drawEndSec) - timelineToSourceSec(drawStartSec)) * sampleRate) /
+          Math.max(1, xEnd - xStart);
 
-          const idx0 = Math.max(0, Math.floor(s0 * sampleRate));
-          const idx1 = Math.min(totalSamples - 1, Math.max(idx0, Math.ceil(s1 * sampleRate)));
-          const span = idx1 - idx0 + 1;
-          const stride = span > maxScanSamples ? Math.ceil(span / maxScanSamples) : 1;
-
-          let minV = 0;
-          let maxV = 0;
-          let sumSq = 0;
-          let samplesRead = 0;
-
-          for (let i = idx0; i <= idx1; i += stride) {
-            const v = ch1 ? (ch0[i] + ch1[i]) * 0.5 : ch0[i];
-            if (v < minV) minV = v;
-            if (v > maxV) maxV = v;
-            sumSq += v * v;
-            samplesRead++;
+        // Ultra-zoom polyline mode when < 2 samples per pixel
+        if (avgSamplesPerPx <= 2) {
+          ctx.beginPath();
+          ctx.strokeStyle = fillColor;
+          ctx.lineWidth = 1.5;
+          let started = false;
+          for (let px = xStart; px <= xEnd; px++) {
+            const tSec = visibleStartSec + px / zoomPxPerSec;
+            const srcSec = timelineToSourceSec(tSec);
+            if (srcSec < 0 || srcSec >= asset.duration) continue;
+            const localSec = srcSec - pcmStartSec;
+            if (localSec < 0) continue;
+            const sIdx = Math.round(localSec * sampleRate);
+            if (sIdx < 0 || sIdx >= totalSamples) continue;
+            const val = ch1 ? (ch0[sIdx] + ch1[sIdx]) * 0.5 : ch0[sIdx];
+            const clamped = Math.max(-1, Math.min(1, val * verticalGain));
+            const y = midY - clamped * waveHalfH;
+            if (!started) {
+              ctx.moveTo(px, y);
+              started = true;
+            } else {
+              ctx.lineTo(px, y);
+            }
           }
+          ctx.stroke();
+        } else {
+          // High-precision peak & RMS envelope per pixel column
+          const maxScanSamples = 320;
+          for (let px = xStart; px < xEnd; px++) {
+            const t0 = visibleStartSec + px / zoomPxPerSec;
+            const t1 = visibleStartSec + (px + 1) / zoomPxPerSec;
+            const s0 = timelineToSourceSec(t0);
+            const s1 = timelineToSourceSec(t1);
+            if (s1 <= 0 || s0 >= asset.duration) continue;
 
-          const gMin = Math.max(-1, Math.min(1, minV * verticalGain));
-          const gMax = Math.max(-1, Math.min(1, maxV * verticalGain));
-          const rms = samplesRead > 0 ? Math.min(1, Math.sqrt(sumSq / samplesRead) * verticalGain) : 0;
+            const idx0 = Math.max(0, Math.floor((s0 - pcmStartSec) * sampleRate));
+            const idx1 = Math.min(
+              totalSamples - 1,
+              Math.max(idx0, Math.ceil((s1 - pcmStartSec) * sampleRate))
+            );
+            if (idx0 >= totalSamples || idx1 < 0) continue;
+            const span = idx1 - idx0 + 1;
+            const stride = span > maxScanSamples ? Math.ceil(span / maxScanSamples) : 1;
 
-          const yTop = midY - gMax * waveHalfH;
-          const yBot = midY - gMin * waveHalfH;
-          const barH = Math.max(1.2, yBot - yTop);
+            let minV = 0;
+            let maxV = 0;
+            let sumSq = 0;
+            let samplesRead = 0;
 
-          // Peak span
-          ctx.fillStyle = rmsColor;
-          ctx.fillRect(px, yTop, 1, barH);
+            for (let i = idx0; i <= idx1; i += stride) {
+              const v = ch1 ? (ch0[i] + ch1[i]) * 0.5 : ch0[i];
+              if (v < minV) minV = v;
+              if (v > maxV) maxV = v;
+              sumSq += v * v;
+              samplesRead++;
+            }
 
-          // Brighter inner core / peak outline
-          ctx.fillStyle = fillColor;
-          const rmsH = Math.max(1, rms * waveHalfH * 2);
-          ctx.fillRect(px, midY - rmsH / 2, 1, rmsH);
-          ctx.fillRect(px, yTop, 1, 1.4);
-          ctx.fillRect(px, yBot - 1.4, 1, 1.4);
+            const gMin = Math.max(-1, Math.min(1, minV * verticalGain));
+            const gMax = Math.max(-1, Math.min(1, maxV * verticalGain));
+            const rms = samplesRead > 0 ? Math.min(1, Math.sqrt(sumSq / samplesRead) * verticalGain) : 0;
+
+            const yTop = midY - gMax * waveHalfH;
+            const yBot = midY - gMin * waveHalfH;
+            const barH = Math.max(1.2, yBot - yTop);
+
+            // Peak span
+            ctx.fillStyle = rmsColor;
+            ctx.fillRect(px, yTop, 1, barH);
+
+            // Brighter inner core / peak outline
+            ctx.fillStyle = fillColor;
+            const rmsH = Math.max(1, rms * waveHalfH * 2);
+            ctx.fillRect(px, midY - rmsH / 2, 1, rmsH);
+            ctx.fillRect(px, yTop, 1, 1.4);
+            ctx.fillRect(px, yBot - 1.4, 1, 1.4);
+          }
         }
       }
 
@@ -512,6 +611,7 @@ const HighResTrackCanvas: React.FC<HighResTrackCanvasProps> = React.memo(({
     showMasterGrid,
     showClipBeats,
     gridTicks,
+    pcmRev,
   ]);
 
   return (
@@ -989,28 +1089,28 @@ export const SuperZoomModal: React.FC<SuperZoomModalProps> = ({
       return;
     }
 
-    const res = autoAlignOverlapShiftSec({
+    void autoAlignOverlapShiftSecAsync({
       project: projectRef.current,
       targetClip: clip,
       targetAsset: asset,
       referenceClip: bestRef.clip,
       referenceAsset: bestRef.asset,
+    }).then((res) => {
+      if (!res) {
+        setAlignMessage('Could not lock kick transients cleanly');
+        window.setTimeout(() => setAlignMessage(null), 2400);
+        return;
+      }
+
+      const nextStart = Math.max(0, clip.startSec + res.deltaSec);
+      onMoveClip(track.id, track.id, clip.id, nextStart);
+      onCommitTempoChange?.();
+      const ms = res.deltaSec * 1000;
+      setAlignMessage(
+        `Locked transients (${ms >= 0 ? '+' : ''}${ms.toFixed(1)} ms · ${Math.round(res.confidence * 100)}% conf)`
+      );
+      window.setTimeout(() => setAlignMessage(null), 3000);
     });
-
-    if (!res) {
-      setAlignMessage('Could not lock kick transients cleanly');
-      window.setTimeout(() => setAlignMessage(null), 2400);
-      return;
-    }
-
-    const nextStart = Math.max(0, clip.startSec + res.deltaSec);
-    onMoveClip(track.id, track.id, clip.id, nextStart);
-    onCommitTempoChange?.();
-    const ms = res.deltaSec * 1000;
-    setAlignMessage(
-      `Locked transients (${ms >= 0 ? '+' : ''}${ms.toFixed(1)} ms · ${Math.round(res.confidence * 100)}% conf)`
-    );
-    window.setTimeout(() => setAlignMessage(null), 3000);
   }, [selectedEntry, onMoveClip, onCommitTempoChange]);
 
   const stepZoom = useCallback(

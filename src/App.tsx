@@ -47,10 +47,12 @@ import {
   pickDjFolderHandle,
   saveCachedTrackAnalysis,
   saveDjFolderSnapshot,
+  scanDesktopDjFolder,
   scanDirectoryHandle,
   scanFileListFromDirectoryInput,
   verifyFolderPermission,
 } from './storage/djFolder';
+import { getDesktopApi } from './platform/desktopBridge';
 import {
   clearAutosaveManifest,
   downloadPlaylistText,
@@ -86,11 +88,54 @@ import type {
   NleTrack,
   SavedProjectManifest,
   SerializedTrackRef,
+  TrackAnalysisMeta,
   TrackAsset,
 } from './types/audio';
 import { THEME_LIST, ThemeProvider, useTheme } from './theme/themes';
 
 const TRACK_ACCENTS = ['#F59E0B', '#06B6D4', '#10B981', '#A78BFA', '#F472B6'];
+
+function getEditableMixSignature(
+  projectName: string,
+  project: NleProjectState,
+  tracks: TrackAsset[]
+): string {
+  return JSON.stringify({
+    projectName: projectName.trim() || 'Untitled Mix',
+    masterBpm: project.masterBpm,
+    keyLock: project.keyLock ?? true,
+    masterVolume: project.masterVolume ?? DEFAULT_MASTER_VOLUME,
+    tempoPoints: project.tempoPoints,
+    defaultMixOptions: project.defaultMixOptions,
+    tracks: tracks.map((t) => ({
+      id: t.id,
+      name: t.name,
+      fileName: t.fileName,
+      bpm: t.bpm,
+      beatOffsetSec: t.beatOffsetSec,
+      manualBeatgrid: Boolean(t.manualBeatgrid),
+      musicalKey: t.musicalKey,
+      orderIndex: t.orderIndex,
+    })),
+    lanes: project.tracks.map((lane) => ({
+      id: lane.id,
+      name: lane.name,
+      volume: lane.volume,
+      pan: lane.pan,
+      muted: lane.muted,
+      soloed: lane.soloed,
+      effects: lane.effects,
+      automationLanes: {
+        volume: lane.automationLanes.volume.points,
+        pan: lane.automationLanes.pan.points,
+        filterCutoff: lane.automationLanes.filterCutoff.points,
+        fxWet: lane.automationLanes.fxWet.points,
+        speed: lane.automationLanes.speed.points,
+      },
+      clips: lane.clips,
+    })),
+  });
+}
 
 function createDefaultAutomationLanes(): Record<AutomationParam, AutomationLane> {
   return {
@@ -213,6 +258,7 @@ function AppStudio() {
 
   // Linked DJ Folder state & background pre-analysis queue
   const [djFolderHandle, setDjFolderHandle] = useState<DirectoryHandleLike | null>(null);
+  const [desktopDjFolderPath, setDesktopDjFolderPath] = useState<string | null>(null);
   const [djFolderName, setDjFolderName] = useState<string | null>(null);
   const [djFolderFiles, setDjFolderFiles] = useState<FolderAudioFile[]>([]);
   const [folderNeedsPermission, setFolderNeedsPermission] = useState(false);
@@ -490,17 +536,104 @@ function AppStudio() {
     []
   );
 
-  // Check for persisted DJ Folder handle and IndexedDB autosave on mount
+  /** Desktop-native folder scan + snapshot diffing (no browser permission dialogs). */
+  const scanDesktopFolderAndDetectChanges = useCallback(
+    async (
+      folderPath: string,
+      options: { isStartup: boolean; isCancelled?: () => boolean }
+    ): Promise<FolderAudioFile[] | null> => {
+      const scan = await scanDesktopDjFolder(folderPath);
+      if (!scan || options.isCancelled?.()) return null;
+
+      setDesktopDjFolderPath(scan.folderPath);
+      setDjFolderName(scan.folderName);
+      setFolderNeedsPermission(false);
+
+      const hydrated = await hydrateFolderFilesWithCache(scan.files);
+      if (options.isCancelled?.()) return null;
+
+      const prevSnapshot = await loadDjFolderSnapshot();
+      if (options.isCancelled?.()) return null;
+
+      const diff = diffFolderSnapshots(prevSnapshot, scan.folderName, hydrated);
+      await saveDjFolderSnapshot(scan.folderName, hydrated);
+      if (options.isCancelled?.()) return null;
+
+      folderAnalysisSessionRef.current += 1;
+      setIsAnalyzingFolder(false);
+      setFolderAnalysisProgress(null);
+      setDjFolderFiles(hydrated);
+      setDjFolderVerified(true);
+
+      if (diff.hasBaseline) {
+        setFolderDiffSummary(diff);
+        const changedCount =
+          diff.addedPaths.length + diff.modifiedPaths.length + diff.removedPaths.length;
+
+        if (changedCount > 0) {
+          const parts: string[] = [];
+          if (diff.addedPaths.length > 0) parts.push(`+${diff.addedPaths.length} added`);
+          if (diff.modifiedPaths.length > 0) parts.push(`${diff.modifiedPaths.length} modified`);
+          if (diff.removedPaths.length > 0) parts.push(`${diff.removedPaths.length} removed`);
+          setStatusNotice(`"${scan.folderName}" updated (${parts.join(', ')}).`);
+
+          if (diff.addedPaths.length > 0 || diff.modifiedPaths.length > 0) {
+            const changedSet = new Set(
+              [...diff.addedPaths, ...diff.modifiedPaths].map((p) => p.toLowerCase())
+            );
+            const changedUncached = hydrated.filter(
+              (f) =>
+                changedSet.has(f.relativePath.toLowerCase()) && !f.analysis && !f.analysisError
+            );
+            if (changedUncached.length > 0) {
+              startFolderAnalysisRef.current(changedUncached);
+            }
+          }
+        } else if (!options.isStartup) {
+          setStatusNotice(
+            `Rescanned "${scan.folderName}" — up to date (${hydrated.length} audio ${
+              hydrated.length === 1 ? 'file' : 'files'
+            }).`
+          );
+        }
+      } else {
+        setFolderDiffSummary(null);
+        if (!options.isStartup) {
+          setStatusNotice(
+            `Rescanned "${scan.folderName}" (${hydrated.length} audio ${
+              hydrated.length === 1 ? 'file' : 'files'
+            } indexed).`
+          );
+        }
+      }
+
+      return hydrated;
+    },
+    []
+  );
+
+  // Check for persisted DJ Folder handle (or Desktop folder path) and IndexedDB autosave on mount
   useEffect(() => {
     let cancelled = false;
     (async () => {
-      const [savedHandle, savedManifest] = await Promise.all([
-        loadDjFolderHandle(),
+      const desktopApi = getDesktopApi();
+      const [savedHandle, savedManifest, desktopSettings] = await Promise.all([
+        desktopApi ? Promise.resolve(null) : loadDjFolderHandle(),
         loadAutosaveManifest(),
+        desktopApi ? desktopApi.loadSettings() : Promise.resolve({} as { djFolderPath?: string }),
       ]);
       if (cancelled) return;
 
-      if (savedHandle) {
+      if (desktopApi && desktopSettings.djFolderPath) {
+        try {
+          await scanDesktopFolderAndDetectChanges(desktopSettings.djFolderPath, {
+            isStartup: true,
+            isCancelled: () => cancelled,
+          });
+        } catch {
+          if (!cancelled) setDjFolderVerified(false);
+        }
+      } else if (savedHandle) {
         setDjFolderHandle(savedHandle);
         setDjFolderName(savedHandle.name);
         try {
@@ -689,7 +822,7 @@ function AppStudio() {
         const item = newFiles[i];
         try {
           // Reuse pre-scanned BPM/key metadata when available to skip duplicate detection work
-          const asset = await decodeAndAnalyzeFile(item.file, ctx, baseCount + i, {
+          const asset = await decodeAndAnalyzeFile(item, ctx, baseCount + i, {
             relativePath: item.relativePath,
             preservedMeta: item.analysis
               ? {
@@ -760,12 +893,20 @@ function AppStudio() {
       }
       const loadedPlayheadSec = Math.max(0, manifest.project.playheadSec ?? 0);
       playheadAnchorSecRef.current = loadedPlayheadSec;
-      setNleProject({
+      const hydratedProject: NleProjectState = {
         ...manifest.project,
         defaultMixOptions: resolveAutoMixDefaults(manifest.project.defaultMixOptions),
         isPlaying: false,
         playheadSec: loadedPlayheadSec,
-      });
+      };
+      setNleProject(hydratedProject);
+      const loadedSig = getEditableMixSignature(
+        manifest.projectName,
+        hydratedProject,
+        sorted
+      );
+      lastSavedSignatureRef.current = loadedSig;
+      setLastSavedSignature(loadedSig);
       setPendingAutosave(null);
       setRelinkModalOpen(false);
       setPendingManifest(null);
@@ -805,7 +946,7 @@ function AppStudio() {
           `Decoding (${i + 1}/${matched.length}): ${folderFile.fileName}`
         );
         try {
-          const asset = await decodeAndAnalyzeFile(folderFile.file, ctx, trackRef.orderIndex, {
+          const asset = await decodeAndAnalyzeFile(folderFile, ctx, trackRef.orderIndex, {
             id: trackRef.id,
             relativePath: folderFile.relativePath,
             preservedMeta: {
@@ -875,6 +1016,20 @@ function AppStudio() {
         return;
       }
 
+      // 2b. On Desktop (Electron), check the saved DJ Folder path directly on disk
+      const desktopApi = getDesktopApi();
+      if (desktopApi) {
+        const folderPath = desktopDjFolderPath ?? (await desktopApi.loadSettings()).djFolderPath;
+        if (folderPath) {
+          const scanned = await scanDesktopFolderAndDetectChanges(folderPath, { isStartup: false });
+          if (scanned && scanned.length > 0) {
+            setPendingHandleForModal(null);
+            await resolveManifestAgainstFiles(manifest, scanned, initialResolved, true);
+            return;
+          }
+        }
+      }
+
       // 3. Check persisted FileSystemDirectoryHandle permission
       const handle = djFolderHandle ?? (await loadDjFolderHandle());
       if (handle) {
@@ -911,13 +1066,50 @@ function AppStudio() {
       );
       setRelinkModalOpen(true);
     },
-    [commitLoadedProject, djFolderFiles, djFolderHandle, resolveManifestAgainstFiles]
+    [
+      commitLoadedProject,
+      desktopDjFolderPath,
+      djFolderFiles,
+      djFolderHandle,
+      resolveManifestAgainstFiles,
+      scanDesktopFolderAndDetectChanges,
+    ]
   );
 
-  /** Triggers folder selection via File System Access API, falling back to <input webkitdirectory>. */
+  /** Triggers folder selection via native Desktop picker (Electron) or File System Access API (Web). */
   const triggerPickDjFolder = useCallback(
     async (mode: 'crate' | 'relink') => {
       directoryFallbackModeRef.current = mode;
+
+      // Desktop (Electron): native Windows folder dialog with persistent disk path & cache
+      const desktopApi = getDesktopApi();
+      if (desktopApi) {
+        try {
+          const pickedPath = await desktopApi.pickDjFolder();
+          if (!pickedPath) return;
+          const hydrated = await scanDesktopFolderAndDetectChanges(pickedPath, {
+            isStartup: false,
+          });
+          if (!hydrated) return;
+          setDjFolderChecked(true);
+          if (mode === 'crate') {
+            setStatusNotice(
+              hydrated.length > 0
+                ? `Indexed ${hydrated.length} audio ${hydrated.length === 1 ? 'file' : 'files'} in "${pickedPath.split(/[\\/]/).pop() ?? pickedPath}".`
+                : `No supported audio files found in that folder.`
+            );
+          } else if (pendingManifest) {
+            await resolveManifestAgainstFiles(pendingManifest, hydrated, relinkResolvedMap, true);
+          }
+          return;
+        } catch (err) {
+          setImportError(
+            err instanceof Error ? err.message : 'Could not open the selected DJ Folder.'
+          );
+          return;
+        }
+      }
+
       try {
         const handle = await pickDjFolderHandle();
         if (!handle) return; // User cancelled
@@ -957,7 +1149,7 @@ function AppStudio() {
         }
       }
     },
-    [pendingManifest, relinkResolvedMap, resolveManifestAgainstFiles]
+    [pendingManifest, relinkResolvedMap, resolveManifestAgainstFiles, scanDesktopFolderAndDetectChanges]
   );
 
   const handleDirectoryFallbackChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -991,6 +1183,16 @@ function AppStudio() {
   };
 
   const handleSyncDjFolder = useCallback(async () => {
+    if (desktopDjFolderPath) {
+      try {
+        await scanDesktopFolderAndDetectChanges(desktopDjFolderPath, { isStartup: false });
+      } catch (err) {
+        setImportError(
+          err instanceof Error ? err.message : 'Could not rescan the linked DJ Folder.'
+        );
+      }
+      return;
+    }
     if (!djFolderHandle) return;
     try {
       await scanHandleAndDetectChanges(djFolderHandle, {
@@ -1002,7 +1204,7 @@ function AppStudio() {
         err instanceof Error ? err.message : 'Could not rescan the linked DJ Folder.'
       );
     }
-  }, [djFolderHandle, scanHandleAndDetectChanges]);
+  }, [desktopDjFolderPath, djFolderHandle, scanDesktopFolderAndDetectChanges, scanHandleAndDetectChanges]);
 
   const handleIndexDroppedDjFolder = useCallback(
     (folderFiles: FolderAudioFile[], folderTitle?: string | null) => {
@@ -1109,9 +1311,10 @@ function AppStudio() {
             );
           } else {
             try {
-              const meta = inPlaylist
-                ? analyzeAudioBufferMeta(inPlaylist.audioBuffer)
-                : await analyzeAudioFileMeta(item.file, ctx);
+              const meta =
+                inPlaylist && inPlaylist.audioBuffer
+                  ? analyzeAudioBufferMeta(inPlaylist.audioBuffer)
+                  : await analyzeAudioFileMeta(item, ctx, forceRescan);
               if (folderAnalysisSessionRef.current !== sessionId) return;
               await saveCachedTrackAnalysis(getFolderFileCacheKey(item), meta);
               setDjFolderFiles((prev) =>
@@ -1253,7 +1456,25 @@ function AppStudio() {
         await new Promise((resolve) => window.setTimeout(resolve, 16));
         if (playlistRescanSessionRef.current !== sessionId) return;
 
-        const meta = analyzeAudioBufferMeta(track.audioBuffer);
+        const desktopApi = getDesktopApi();
+        let meta: TrackAnalysisMeta;
+        if (track.audioBuffer) {
+          meta = analyzeAudioBufferMeta(track.audioBuffer);
+        } else if (desktopApi && track.localFilePath) {
+          const res = await desktopApi.analyzeTrackFromDisk(track.localFilePath, {
+            forceRescan: true,
+          });
+          meta = {
+            bpm: res.bpm,
+            beatOffsetSec: res.beatOffsetSec,
+            musicalKey: res.musicalKey,
+            camelotCode: res.camelotCode,
+            duration: res.duration,
+            analyzedAt: res.analyzedAt,
+          };
+        } else {
+          continue;
+        }
         const updatedTrack: TrackAsset = {
           ...track,
           bpm: meta.bpm,
@@ -1423,16 +1644,52 @@ function AppStudio() {
     [commitLoadedProject, pendingManifest, relinkMissingTracks, relinkResolvedMap]
   );
 
-  const handleSaveProject = () => {
+  const saveCurrentProjectAsync = useCallback(async (): Promise<boolean> => {
     const manifest = serializeProjectManifest(
       projectName,
       nleProject,
       tracks,
       djFolderName ?? undefined
     );
+    const json = JSON.stringify(manifest, null, 2);
+    const safeSlug =
+      (manifest.projectName || 'openmix')
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]+/g, '-')
+        .replace(/^-+|-+$/g, '') || 'openmix';
+
+    const desktopApi = getDesktopApi();
+    if (desktopApi) {
+      const savedPath = await desktopApi.saveTextFile(
+        `${safeSlug}.openmix.json`,
+        json,
+        'OpenMix Studio Project',
+        'json'
+      );
+      if (!savedPath) {
+        return false; // User cancelled Save dialog
+      }
+      await saveAutosaveManifest(manifest);
+      const sig = getEditableMixSignature(projectName, nleProject, tracks);
+      lastSavedSignatureRef.current = sig;
+      setLastSavedSignature(sig);
+      const savedName = savedPath.split(/[\\/]/).pop() ?? `${safeSlug}.openmix.json`;
+      setStatusNotice(`Saved "${savedName}" (${manifest.trackRefs.length} track refs).`);
+      return true;
+    }
+
     downloadProjectManifest(manifest);
     void saveAutosaveManifest(manifest);
+    const sig = getEditableMixSignature(projectName, nleProject, tracks);
+    lastSavedSignatureRef.current = sig;
+    setLastSavedSignature(sig);
     setStatusNotice(`Saved "${manifest.projectName}.openmix.json" (${manifest.trackRefs.length} track refs).`);
+    return true;
+  }, [djFolderName, nleProject, projectName, tracks]);
+
+  const handleSaveProject = () => {
+    void saveCurrentProjectAsync();
   };
 
   const handleExportPlaylistText = () => {
@@ -1446,6 +1703,49 @@ function AppStudio() {
     [nleProject.tracks]
   );
 
+  // Track unsaved edits for quit-confirmation prompt (ignores playhead/zoom/UI-only state)
+  const currentMixSignature = useMemo(
+    () => getEditableMixSignature(projectName, nleProject, tracks),
+    [projectName, nleProject, tracks]
+  );
+  const lastSavedSignatureRef = useRef<string>(currentMixSignature);
+  const [lastSavedSignature, setLastSavedSignature] = useState<string>(currentMixSignature);
+  const hasUnsavedChanges =
+    (tracks.length > 0 || totalClipCount > 0) &&
+    currentMixSignature !== lastSavedSignature &&
+    currentMixSignature !== lastSavedSignatureRef.current;
+
+  const saveCurrentProjectRef = useRef(saveCurrentProjectAsync);
+  saveCurrentProjectRef.current = saveCurrentProjectAsync;
+
+  useEffect(() => {
+    const desktopApi = getDesktopApi();
+    if (desktopApi) {
+      desktopApi.setUnsavedChanges(hasUnsavedChanges, projectName);
+      return;
+    }
+    if (!hasUnsavedChanges) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => {
+      window.removeEventListener('beforeunload', onBeforeUnload);
+    };
+  }, [hasUnsavedChanges, projectName]);
+
+  useEffect(() => {
+    const desktopApi = getDesktopApi();
+    if (!desktopApi) return;
+    return desktopApi.onRequestSaveBeforeQuit(() => {
+      void saveCurrentProjectRef.current().then(
+        (saved) => desktopApi.notifySaveBeforeQuitResult(saved),
+        () => desktopApi.notifySaveBeforeQuitResult(false)
+      );
+    });
+  }, []);
+
   const resetWorkspaceForNewMix = useCallback(() => {
     nleEngine.stop();
     nleEngine.stopPreview();
@@ -1457,7 +1757,7 @@ function AppStudio() {
     setImportError(null);
     setPendingAutosave(null);
     void clearAutosaveManifest();
-    setNleProject({
+    const freshProject: NleProjectState = {
       masterBpm: 124,
       masterVolume: DEFAULT_MASTER_VOLUME,
       showTempoLane: false,
@@ -1472,7 +1772,11 @@ function AppStudio() {
       loopEndSec: 32,
       defaultMixOptions: { ...DEFAULT_AUTO_MIX_OPTIONS },
       tracks: [createNleTrack(0), createNleTrack(1), createNleTrack(2)],
-    });
+    };
+    setNleProject(freshProject);
+    const freshSig = getEditableMixSignature('Untitled Mix', freshProject, []);
+    lastSavedSignatureRef.current = freshSig;
+    setLastSavedSignature(freshSig);
   }, []);
 
   const handleRequestNewMix = () => {
@@ -1612,9 +1916,39 @@ function AppStudio() {
         explicitBeatOffsetSec !== undefined && Number.isFinite(explicitBeatOffsetSec);
       const nextBeatOffsetSec = hasExplicitOffset
         ? Math.max(0, explicitBeatOffsetSec)
-        : editedTrack && bpmChanged
+        : editedTrack && bpmChanged && editedTrack.audioBuffer
           ? detectBeatOffsetForBuffer(editedTrack.audioBuffer, bpm)
           : editedTrack?.beatOffsetSec ?? 0;
+
+      // On Desktop (disk-streamed without AudioBuffer), refine beat offset asynchronously via Node backend
+      if (editedTrack && bpmChanged && !hasExplicitOffset && !editedTrack.audioBuffer && editedTrack.localFilePath) {
+        const api = getDesktopApi();
+        if (api) {
+          void api.detectBeatOffsetFromDisk(editedTrack.localFilePath, bpm).then((detected) => {
+            setTracks((prev) =>
+              prev.map((t) => (t.id === trackId ? { ...t, beatOffsetSec: detected } : t))
+            );
+            void api.persistManualTrackMeta(editedTrack.localFilePath!, {
+              bpm,
+              beatOffsetSec: detected,
+              manualBeatgrid: true,
+              musicalKey,
+              camelotCode,
+            });
+          });
+        }
+      } else if (editedTrack?.localFilePath) {
+        const api = getDesktopApi();
+        if (api) {
+          void api.persistManualTrackMeta(editedTrack.localFilePath, {
+            bpm,
+            beatOffsetSec: nextBeatOffsetSec,
+            manualBeatgrid: hasExplicitOffset || bpmChanged || editedTrack.manualBeatgrid ? true : undefined,
+            musicalKey,
+            camelotCode,
+          });
+        }
+      }
 
       const markManualBeatgrid = hasExplicitOffset || bpmChanged;
 
@@ -3069,7 +3403,7 @@ function AppStudio() {
             djFolderFiles={djFolderFiles}
             playlistTracks={tracks}
             masterBpm={nleProject.masterBpm}
-            canSyncDjFolder={djFolderHandle !== null}
+            canSyncDjFolder={djFolderHandle !== null || desktopDjFolderPath !== null}
             folderNeedsPermission={folderNeedsPermission}
             folderDiffSummary={folderDiffSummary}
             importingCount={importingCount}

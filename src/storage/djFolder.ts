@@ -1,4 +1,9 @@
 import { isSupportedAudioFile } from '../audio/analysis';
+import {
+  getDesktopApi,
+  mapDesktopFolderScanToFiles,
+  resolveDesktopFilePath,
+} from '../platform/desktopBridge';
 import type {
   DjFolderDiffSummary,
   DjFolderSnapshot,
@@ -410,6 +415,7 @@ export function scanFileListFromDirectoryInput(
 
     results.push({
       file,
+      localFilePath: resolveDesktopFilePath(file),
       fileName: file.name,
       relativePath,
       fileSize: file.size,
@@ -437,6 +443,7 @@ export async function extractDroppedAudioFiles(
       .filter((f) => isSupportedAudioFile(f.name, f.type))
       .map((f) => ({
         file: f,
+        localFilePath: resolveDesktopFilePath(f),
         fileName: f.name,
         relativePath: f.name,
         fileSize: f.size,
@@ -464,6 +471,7 @@ export async function extractDroppedAudioFiles(
         const relPath = prefix ? `${prefix}/${file.name}` : file.name;
         collected.push({
           file,
+          localFilePath: resolveDesktopFilePath(file),
           fileName: file.name,
           relativePath: relPath,
           fileSize: file.size,
@@ -502,4 +510,23 @@ export async function extractDroppedAudioFiles(
 
   collected.sort((a, b) => a.relativePath.localeCompare(b.relativePath));
   return { folderName: droppedFolderName, files: collected };
+}
+
+/**
+ * Scans a local DJ folder on disk via Electron's Node backend (no browser permission prompts
+ * and instant hydration from the disk-based waveform/BPM cache).
+ */
+export async function scanDesktopDjFolder(folderPath: string): Promise<{
+  folderPath: string;
+  folderName: string;
+  files: FolderAudioFile[];
+} | null> {
+  const api = getDesktopApi();
+  if (!api) return null;
+  const scan = await api.scanDjFolder(folderPath);
+  return {
+    folderPath: scan.folderPath,
+    folderName: scan.folderName,
+    files: mapDesktopFolderScanToFiles(scan),
+  };
 }
