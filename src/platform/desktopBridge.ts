@@ -43,6 +43,7 @@ export interface DesktopFolderScanResult {
     relativePath: string;
     fileSize: number;
     lastModified: number;
+    artist?: string;
     analysis?: {
       bpm: number;
       beatOffsetSec: number;
@@ -70,8 +71,8 @@ export interface OpenMixDesktopApi {
   getMediaUrl(filePath: string): Promise<string>;
   pickDjFolder(): Promise<string | null>;
   pickAudioFiles(): Promise<string[]>;
-  loadSettings(): Promise<{ djFolderPath?: string }>;
-  saveSettings(settings: { djFolderPath?: string }): Promise<void>;
+  loadSettings(): Promise<{ djFolderPath?: string; djFolderPaths?: string[] }>;
+  saveSettings(settings: { djFolderPath?: string; djFolderPaths?: string[] }): Promise<void>;
   scanDjFolder(folderPath: string): Promise<DesktopFolderScanResult>;
   analyzeTrackFromDisk(
     filePath: string,
@@ -368,6 +369,7 @@ export function mapDesktopFolderScanToFiles(scan: DesktopFolderScanResult): Fold
     mediaUrl: item.mediaUrl,
     fileSize: item.fileSize,
     lastModified: item.lastModified,
+    artist: item.artist,
     analysis: item.analysis,
   }));
 }

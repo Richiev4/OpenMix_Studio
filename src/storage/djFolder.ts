@@ -1,4 +1,5 @@
 import { isSupportedAudioFile } from '../audio/analysis';
+import { readAudioFileArtist } from '../audio/metadata';
 import {
   getDesktopApi,
   mapDesktopFolderScanToFiles,
@@ -124,9 +125,22 @@ function getLegacyV3CacheKey(
   return `v3::${file.fileName.toLowerCase()}::${file.fileSize}::${file.lastModified}`;
 }
 
-/** Loads all cached pre-analyzed track metadata entries from IndexedDB in a single read transaction. */
-export async function loadCachedTrackAnalysisMap(): Promise<Map<string, TrackAnalysisMeta>> {
-  const result = new Map<string, TrackAnalysisMeta>();
+function getFolderFileTagCacheKey(
+  file: Pick<FolderAudioFile, 'fileName' | 'fileSize' | 'lastModified'>
+): string {
+  return `tag-v1::${file.fileName.toLowerCase()}::${file.fileSize}::${file.lastModified}`;
+}
+
+interface CachedTagMeta {
+  artist: string;
+}
+
+async function loadCachedAnalysisAndTagMaps(): Promise<{
+  analysis: Map<string, TrackAnalysisMeta>;
+  tags: Map<string, CachedTagMeta>;
+}> {
+  const analysis = new Map<string, TrackAnalysisMeta>();
+  const tags = new Map<string, CachedTagMeta>();
   try {
     const db = await openStudioDb();
     await new Promise<void>((resolve, reject) => {
@@ -137,7 +151,11 @@ export async function loadCachedTrackAnalysisMap(): Promise<Map<string, TrackAna
         const cursor = req.result;
         if (cursor) {
           if (typeof cursor.key === 'string' && cursor.value) {
-            result.set(cursor.key, cursor.value as TrackAnalysisMeta);
+            if (cursor.key.startsWith('tag-v1::')) {
+              tags.set(cursor.key, cursor.value as CachedTagMeta);
+            } else {
+              analysis.set(cursor.key, cursor.value as TrackAnalysisMeta);
+            }
           }
           cursor.continue();
         } else {
@@ -150,7 +168,32 @@ export async function loadCachedTrackAnalysisMap(): Promise<Map<string, TrackAna
   } catch {
     // Non-fatal in private browsing or restricted contexts
   }
-  return result;
+  return { analysis, tags };
+}
+
+async function saveCachedTagBatch(entries: Array<[string, CachedTagMeta]>): Promise<void> {
+  if (entries.length === 0) return;
+  try {
+    const db = await openStudioDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_ANALYSIS_CACHE, 'readwrite');
+      const store = tx.objectStore(STORE_ANALYSIS_CACHE);
+      for (const [key, val] of entries) {
+        store.put(val, key);
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+  } catch {
+    // Ignore storage quota or private-mode failures
+  }
+}
+
+/** Loads all cached pre-analyzed track metadata entries from IndexedDB in a single read transaction. */
+export async function loadCachedTrackAnalysisMap(): Promise<Map<string, TrackAnalysisMeta>> {
+  const { analysis } = await loadCachedAnalysisAndTagMaps();
+  return analysis;
 }
 
 /** Persists pre-analyzed BPM/Key/duration metadata for a single audio file in IndexedDB. */
@@ -172,24 +215,71 @@ export async function saveCachedTrackAnalysis(
   }
 }
 
-/** Attaches any previously cached BPM/Key metadata onto scanned FolderAudioFile entries. */
+/** Attaches previously cached BPM/Key metadata and embedded Artist tags onto scanned FolderAudioFile entries. */
 export async function hydrateFolderFilesWithCache(
   files: FolderAudioFile[]
 ): Promise<FolderAudioFile[]> {
   if (files.length === 0) return files;
-  const cache = await loadCachedTrackAnalysisMap();
-  if (cache.size === 0) return files;
+  const { analysis: cache, tags: tagCache } = await loadCachedAnalysisAndTagMaps();
 
-  return files.map((item) => {
-    if (item.analysis) return item;
-    const cachedV4 = cache.get(getFolderFileCacheKey(item));
-    if (cachedV4) return { ...item, analysis: cachedV4 };
-    const legacyV3 = cache.get(getLegacyV3CacheKey(item));
-    if (legacyV3?.manualBeatgrid) {
-      return { ...item, analysis: legacyV3 };
+  const hydrated = files.map((item) => {
+    let next = item;
+    if (!next.analysis) {
+      const cachedV4 = cache.get(getFolderFileCacheKey(item));
+      if (cachedV4) {
+        next = { ...next, analysis: cachedV4 };
+      } else {
+        const legacyV3 = cache.get(getLegacyV3CacheKey(item));
+        if (legacyV3?.manualBeatgrid) {
+          next = { ...next, analysis: legacyV3 };
+        }
+      }
     }
-    return item;
+
+    if (next.artist === undefined) {
+      const cachedTag = tagCache.get(getFolderFileTagCacheKey(item));
+      if (cachedTag && cachedTag.artist) {
+        next = { ...next, artist: cachedTag.artist };
+      }
+    }
+
+    return next;
   });
+
+  // Extract embedded Artist tags from uncached browser File objects in bounded parallel batches
+  const uncachedTagIndices: number[] = [];
+  for (let i = 0; i < hydrated.length; i++) {
+    const item = hydrated[i];
+    if (item.artist !== undefined || !item.file) continue;
+    if (tagCache.has(getFolderFileTagCacheKey(item))) continue;
+    uncachedTagIndices.push(i);
+  }
+
+  if (uncachedTagIndices.length > 0) {
+    const newlyCached: Array<[string, CachedTagMeta]> = [];
+    const concurrency = 8;
+    let cursor = 0;
+
+    const worker = async () => {
+      while (cursor < uncachedTagIndices.length) {
+        const idx = uncachedTagIndices[cursor++];
+        const item = hydrated[idx];
+        if (!item.file) continue;
+        const artist = await readAudioFileArtist(item.file);
+        newlyCached.push([getFolderFileTagCacheKey(item), { artist: artist ?? '' }]);
+        if (artist) {
+          hydrated[idx] = { ...item, artist };
+        }
+      }
+    };
+
+    await Promise.all(
+      Array.from({ length: Math.min(concurrency, uncachedTagIndices.length) }, () => worker())
+    );
+    await saveCachedTagBatch(newlyCached);
+  }
+
+  return hydrated;
 }
 
 /** Saves the full ordered list of persisted DJ folder handles to IndexedDB. */

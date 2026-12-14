@@ -308,6 +308,8 @@ export interface FolderAudioFile {
   folderName?: string;
   fileSize: number;
   lastModified: number;
+  /** Embedded artist tag read from audio file metadata (ID3, MP4, Vorbis, WAV INFO, etc.) */
+  artist?: string;
   /** Pre-analyzed BPM/Key/duration metadata (cached in IndexedDB / Desktop disk cache) */
   analysis?: TrackAnalysisMeta;
   /** True if decoding failed during pre-scan */

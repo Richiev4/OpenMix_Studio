@@ -37,16 +37,23 @@ import { RelinkTracksModal } from './components/RelinkTracksModal';
 import { TrackCrate } from './components/TrackCrate';
 import { WelcomeScreen, type WelcomeDjFolderStatus } from './components/WelcomeScreen';
 import {
+  createDjFolderId,
+  deleteDjFolderSnapshotById,
   type DirectoryHandleLike,
   DjFolderPickerUnavailableError,
+  type DroppedFolderGroup,
   diffFolderSnapshots,
   getFolderFileCacheKey,
+  getFolderFileKey,
   hydrateFolderFilesWithCache,
-  loadDjFolderHandle,
-  loadDjFolderSnapshot,
+  isSameDirectoryHandle,
+  loadDjFolderHandles,
+  loadDjFolderSnapshotById,
+  type PersistedDjFolderHandle,
   pickDjFolderHandle,
   saveCachedTrackAnalysis,
-  saveDjFolderSnapshot,
+  saveDjFolderHandles,
+  saveDjFolderSnapshotById,
   scanDesktopDjFolder,
   scanDirectoryHandle,
   scanFileListFromDirectoryInput,
@@ -81,6 +88,7 @@ import type {
   ClipMixEnvelope,
   DjFolderDiffSummary,
   FolderAudioFile,
+  LinkedDjFolder,
   MissingTrackInfo,
   MixPresetId,
   NleClip,
@@ -92,6 +100,17 @@ import type {
   TrackAsset,
 } from './types/audio';
 import { THEME_LIST, ThemeProvider, useTheme } from './theme/themes';
+
+interface LinkedFolderRecord {
+  id: string;
+  name: string;
+  handle: DirectoryHandleLike | null;
+  desktopPath?: string;
+  addedAt: number;
+  needsPermission: boolean;
+  verified: boolean;
+  files: FolderAudioFile[];
+}
 
 const TRACK_ACCENTS = ['#F59E0B', '#06B6D4', '#10B981', '#A78BFA', '#F472B6'];
 
@@ -256,14 +275,11 @@ function AppStudio() {
   const [mixMenuOpen, setMixMenuOpen] = useState(false);
   const [themeMenuOpen, setThemeMenuOpen] = useState(false);
 
-  // Linked DJ Folder state & background pre-analysis queue
-  const [djFolderHandle, setDjFolderHandle] = useState<DirectoryHandleLike | null>(null);
-  const [desktopDjFolderPath, setDesktopDjFolderPath] = useState<string | null>(null);
-  const [djFolderName, setDjFolderName] = useState<string | null>(null);
-  const [djFolderFiles, setDjFolderFiles] = useState<FolderAudioFile[]>([]);
-  const [folderNeedsPermission, setFolderNeedsPermission] = useState(false);
+  // Linked DJ Folders state & background pre-analysis queue
+  const [linkedFolders, setLinkedFolders] = useState<LinkedFolderRecord[]>([]);
+  const linkedFoldersRef = useRef<LinkedFolderRecord[]>([]);
+  linkedFoldersRef.current = linkedFolders;
   const [djFolderChecked, setDjFolderChecked] = useState(false);
-  const [djFolderVerified, setDjFolderVerified] = useState(false);
   const [folderDiffSummary, setFolderDiffSummary] = useState<DjFolderDiffSummary | null>(null);
   const [isAnalyzingFolder, setIsAnalyzingFolder] = useState(false);
   const [folderAnalysisProgress, setFolderAnalysisProgress] = useState<{
@@ -277,8 +293,32 @@ function AppStudio() {
   } | null>(null);
   const folderAnalysisSessionRef = useRef(0);
   const playlistRescanSessionRef = useRef(0);
+  const djFolderFiles = useMemo(
+    () => linkedFolders.flatMap((folder) => folder.files),
+    [linkedFolders]
+  );
   const djFolderFilesRef = useRef<FolderAudioFile[]>([]);
   djFolderFilesRef.current = djFolderFiles;
+  const linkedFolderSummaries = useMemo<LinkedDjFolder[]>(
+    () =>
+      linkedFolders.map((folder) => ({
+        id: folder.id,
+        name: folder.name,
+        fileCount: folder.files.length,
+        hasHandle: folder.handle !== null || Boolean(folder.desktopPath),
+        needsPermission: folder.needsPermission,
+        verified: folder.verified,
+      })),
+    [linkedFolders]
+  );
+  const djFolderNames = useMemo(
+    () => linkedFolders.map((folder) => folder.name),
+    [linkedFolders]
+  );
+  const djFolderName = useMemo(
+    () => (djFolderNames.length > 0 ? djFolderNames.join(', ') : null),
+    [djFolderNames]
+  );
   const startFolderAnalysisRef = useRef<
     (filesOverride?: FolderAudioFile[], forceRescan?: boolean) => void
   >(() => {});
@@ -289,7 +329,7 @@ function AppStudio() {
   // Project Load / Relink Modal state
   const [relinkModalOpen, setRelinkModalOpen] = useState(false);
   const [pendingManifest, setPendingManifest] = useState<SavedProjectManifest | null>(null);
-  const [pendingHandleForModal, setPendingHandleForModal] = useState<DirectoryHandleLike | null>(null);
+  const [pendingHandlesForModal, setPendingHandlesForModal] = useState<PersistedDjFolderHandle[]>([]);
   const [relinkResolvedMap, setRelinkResolvedMap] = useState<Map<string, TrackAsset>>(new Map());
   const [relinkMissingTracks, setRelinkMissingTracks] = useState<MissingTrackInfo[]>([]);
   const [relinkProcessing, setRelinkProcessing] = useState(false);
@@ -442,210 +482,297 @@ function AppStudio() {
     setTracks((prev) => reorderPlaylistByTimeline(prev, nleProject.tracks));
   }, [autoOrderPlaylist, nleProject.tracks]);
 
+  const persistHandlesFromRecords = useCallback((records: LinkedFolderRecord[]) => {
+    const desktopApi = getDesktopApi();
+    if (desktopApi) {
+      const desktopPaths = records
+        .map((r) => r.desktopPath)
+        .filter((p): p is string => Boolean(p && p.trim().length > 0));
+      void desktopApi.saveSettings({
+        djFolderPath: desktopPaths[0],
+        djFolderPaths: desktopPaths,
+      });
+      return;
+    }
+    const persisted: PersistedDjFolderHandle[] = records
+      .filter((r): r is LinkedFolderRecord & { handle: DirectoryHandleLike } => r.handle !== null)
+      .map((r) => ({
+        id: r.id,
+        name: r.name,
+        handle: r.handle,
+        addedAt: r.addedAt,
+      }));
+    void saveDjFolderHandles(persisted);
+  }, []);
+
+  const updateIndexedFolderFiles = useCallback(
+    (updater: (file: FolderAudioFile) => FolderAudioFile) => {
+      setLinkedFolders((prev) =>
+        prev.map((folder) => {
+          let changed = false;
+          const nextFiles = folder.files.map((file) => {
+            const updated = updater(file);
+            if (updated !== file) changed = true;
+            return updated;
+          });
+          return changed ? { ...folder, files: nextFiles } : folder;
+        })
+      );
+    },
+    []
+  );
+
   /**
-   * Scans a persisted DirectoryHandle, compares contents against the stored snapshot,
-   * updates folder info/UI indicators, and auto-analyzes newly added or modified tracks.
+   * Scans one or more persisted DirectoryHandles (Web) or desktop folder paths (Electron),
+   * compares contents against per-folder snapshots, updates folder info/UI indicators,
+   * and auto-analyzes newly added or modified tracks.
    */
-  const scanHandleAndDetectChanges = useCallback(
+  const scanFoldersAndDetectChanges = useCallback(
     async (
-      handle: DirectoryHandleLike,
+      targets: LinkedFolderRecord[],
       options: {
         requestPermission: boolean;
         isStartup: boolean;
         isCancelled?: () => boolean;
       }
-    ): Promise<boolean> => {
-      const perm = await verifyFolderPermission(handle, options.requestPermission);
-      if (options.isCancelled?.()) return false;
+    ): Promise<FolderAudioFile[]> => {
+      const scannableTargets = targets.filter((t) => t.handle !== null || Boolean(t.desktopPath));
+      if (scannableTargets.length === 0) return [];
 
-      if (perm !== 'granted') {
-        setDjFolderVerified(false);
-        if (options.requestPermission) {
-          setImportError('Read permission was not granted for the linked DJ Folder.');
+      let anyGranted = false;
+      let deniedCount = 0;
+      let hasAnyBaseline = false;
+      const allAdded: string[] = [];
+      const allModified: string[] = [];
+      const allRemoved: string[] = [];
+      const changedUncached: FolderAudioFile[] = [];
+      const updatesById = new Map<string, Partial<LinkedFolderRecord>>();
+      const allScannedFiles: FolderAudioFile[] = [];
+
+      for (const target of scannableTargets) {
+        if (options.isCancelled?.()) return [];
+        try {
+          let folderName = target.name;
+          let scanned: FolderAudioFile[] = [];
+
+          if (target.desktopPath) {
+            const desktopScan = await scanDesktopDjFolder(target.desktopPath);
+            if (!desktopScan || options.isCancelled?.()) {
+              updatesById.set(target.id, { verified: false });
+              continue;
+            }
+            anyGranted = true;
+            folderName = desktopScan.folderName;
+            scanned = desktopScan.files.map((f) => ({
+              ...f,
+              folderId: target.id,
+              folderName,
+            }));
+          } else if (target.handle) {
+            const perm = await verifyFolderPermission(target.handle, options.requestPermission);
+            if (options.isCancelled?.()) return [];
+
+            if (perm !== 'granted') {
+              deniedCount += 1;
+              updatesById.set(target.id, { needsPermission: true, verified: false });
+              continue;
+            }
+
+            anyGranted = true;
+            scanned = await scanDirectoryHandle(target.handle, {
+              folderId: target.id,
+              folderName: target.name,
+            });
+          } else {
+            continue;
+          }
+
+          if (options.isCancelled?.()) return [];
+          const hydrated = await hydrateFolderFilesWithCache(scanned);
+          if (options.isCancelled?.()) return [];
+
+          const prevSnapshot = await loadDjFolderSnapshotById(target.id);
+          if (options.isCancelled?.()) return [];
+
+          const diff = diffFolderSnapshots(prevSnapshot, folderName, hydrated, target.id);
+          await saveDjFolderSnapshotById(target.id, folderName, hydrated);
+          if (options.isCancelled?.()) return [];
+
+          allScannedFiles.push(...hydrated);
+          updatesById.set(target.id, {
+            name: folderName,
+            needsPermission: false,
+            verified: true,
+            files: hydrated,
+          });
+
+          if (diff.hasBaseline) {
+            hasAnyBaseline = true;
+            allAdded.push(...diff.addedPaths);
+            allModified.push(...diff.modifiedPaths);
+            allRemoved.push(...diff.removedPaths);
+
+            if (diff.addedPaths.length > 0 || diff.modifiedPaths.length > 0) {
+              const changedSet = new Set(
+                [...diff.addedPaths, ...diff.modifiedPaths].map((p) => p.toLowerCase())
+              );
+              for (const f of hydrated) {
+                if (
+                  changedSet.has(getFolderFileKey(f)) &&
+                  !f.analysis &&
+                  !f.analysisError
+                ) {
+                  changedUncached.push(f);
+                }
+              }
+            }
+          }
+        } catch {
+          deniedCount += 1;
+          updatesById.set(target.id, { verified: false });
+        }
+      }
+
+      if (options.isCancelled?.()) return [];
+
+      if (anyGranted) {
+        folderAnalysisSessionRef.current += 1;
+        setIsAnalyzingFolder(false);
+        setFolderAnalysisProgress(null);
+      }
+
+      setLinkedFolders((prev) =>
+        prev.map((folder) => {
+          const patch = updatesById.get(folder.id);
+          return patch ? { ...folder, ...patch } : folder;
+        })
+      );
+
+      if (deniedCount > 0 && options.requestPermission && !anyGranted) {
+        setImportError(
+          scannableTargets.length === 1
+            ? `Read permission was not granted for "${scannableTargets[0].name}".`
+            : 'Read permission was not granted for the linked DJ Folders.'
+        );
+        return [];
+      }
+
+      if (anyGranted) {
+        if (hasAnyBaseline) {
+          const mergedDiff: DjFolderDiffSummary = {
+            hasBaseline: true,
+            addedPaths: allAdded,
+            modifiedPaths: allModified,
+            removedPaths: allRemoved,
+            scannedAt: Date.now(),
+          };
+          setFolderDiffSummary(mergedDiff);
+          const changedCount = allAdded.length + allModified.length + allRemoved.length;
+
+          if (changedCount > 0) {
+            const parts: string[] = [];
+            if (allAdded.length > 0) parts.push(`+${allAdded.length} added`);
+            if (allModified.length > 0) parts.push(`${allModified.length} modified`);
+            if (allRemoved.length > 0) parts.push(`${allRemoved.length} removed`);
+            const label =
+              scannableTargets.length === 1
+                ? `"${updatesById.get(scannableTargets[0].id)?.name ?? scannableTargets[0].name}"`
+                : `${scannableTargets.length} DJ Folders`;
+            setStatusNotice(`${label} updated (${parts.join(', ')}).`);
+
+            if (changedUncached.length > 0) {
+              startFolderAnalysisRef.current(changedUncached);
+            }
+          } else if (!options.isStartup) {
+            const label =
+              scannableTargets.length === 1
+                ? `"${updatesById.get(scannableTargets[0].id)?.name ?? scannableTargets[0].name}"`
+                : `${scannableTargets.length} DJ Folders`;
+            setStatusNotice(
+              `Rescanned ${label} — up to date (${allScannedFiles.length} audio ${
+                allScannedFiles.length === 1 ? 'file' : 'files'
+              }).`
+            );
+          }
         } else {
-          setFolderNeedsPermission(true);
-        }
-        return false;
-      }
-
-      setFolderNeedsPermission(false);
-      const scanned = await scanDirectoryHandle(handle);
-      if (options.isCancelled?.()) return false;
-
-      const hydrated = await hydrateFolderFilesWithCache(scanned);
-      if (options.isCancelled?.()) return false;
-
-      const prevSnapshot = await loadDjFolderSnapshot();
-      if (options.isCancelled?.()) return false;
-
-      const diff = diffFolderSnapshots(prevSnapshot, handle.name, hydrated);
-      await saveDjFolderSnapshot(handle.name, hydrated);
-      if (options.isCancelled?.()) return false;
-
-      folderAnalysisSessionRef.current += 1;
-      setIsAnalyzingFolder(false);
-      setFolderAnalysisProgress(null);
-      setDjFolderFiles(hydrated);
-      setDjFolderVerified(true);
-
-      if (diff.hasBaseline) {
-        setFolderDiffSummary(diff);
-        const changedCount =
-          diff.addedPaths.length + diff.modifiedPaths.length + diff.removedPaths.length;
-
-        if (changedCount > 0) {
-          const parts: string[] = [];
-          if (diff.addedPaths.length > 0) parts.push(`+${diff.addedPaths.length} added`);
-          if (diff.modifiedPaths.length > 0) parts.push(`${diff.modifiedPaths.length} modified`);
-          if (diff.removedPaths.length > 0) parts.push(`${diff.removedPaths.length} removed`);
-          setStatusNotice(`"${handle.name}" updated (${parts.join(', ')}).`);
-
-          // Automatically analyze newly added or modified uncached tracks so BPM/Key info stays current
-          if (diff.addedPaths.length > 0 || diff.modifiedPaths.length > 0) {
-            const changedSet = new Set(
-              [...diff.addedPaths, ...diff.modifiedPaths].map((p) => p.toLowerCase())
+          setFolderDiffSummary(null);
+          if (!options.isStartup) {
+            const label =
+              scannableTargets.length === 1
+                ? `"${updatesById.get(scannableTargets[0].id)?.name ?? scannableTargets[0].name}"`
+                : `${scannableTargets.length} DJ Folders`;
+            setStatusNotice(
+              `Rescanned ${label} (${allScannedFiles.length} audio ${
+                allScannedFiles.length === 1 ? 'file' : 'files'
+              } indexed).`
             );
-            const changedUncached = hydrated.filter(
-              (f) =>
-                changedSet.has(f.relativePath.toLowerCase()) && !f.analysis && !f.analysisError
-            );
-            if (changedUncached.length > 0) {
-              startFolderAnalysisRef.current(changedUncached);
-            }
           }
-        } else if (!options.isStartup) {
-          setStatusNotice(
-            `Rescanned "${handle.name}" — up to date (${hydrated.length} audio ${
-              hydrated.length === 1 ? 'file' : 'files'
-            }).`
-          );
-        }
-      } else {
-        setFolderDiffSummary(null);
-        if (!options.isStartup) {
-          setStatusNotice(
-            `Rescanned "${handle.name}" (${hydrated.length} audio ${
-              hydrated.length === 1 ? 'file' : 'files'
-            } indexed).`
-          );
         }
       }
 
-      return true;
+      return allScannedFiles;
     },
     []
   );
 
-  /** Desktop-native folder scan + snapshot diffing (no browser permission dialogs). */
-  const scanDesktopFolderAndDetectChanges = useCallback(
-    async (
-      folderPath: string,
-      options: { isStartup: boolean; isCancelled?: () => boolean }
-    ): Promise<FolderAudioFile[] | null> => {
-      const scan = await scanDesktopDjFolder(folderPath);
-      if (!scan || options.isCancelled?.()) return null;
-
-      setDesktopDjFolderPath(scan.folderPath);
-      setDjFolderName(scan.folderName);
-      setFolderNeedsPermission(false);
-
-      const hydrated = await hydrateFolderFilesWithCache(scan.files);
-      if (options.isCancelled?.()) return null;
-
-      const prevSnapshot = await loadDjFolderSnapshot();
-      if (options.isCancelled?.()) return null;
-
-      const diff = diffFolderSnapshots(prevSnapshot, scan.folderName, hydrated);
-      await saveDjFolderSnapshot(scan.folderName, hydrated);
-      if (options.isCancelled?.()) return null;
-
-      folderAnalysisSessionRef.current += 1;
-      setIsAnalyzingFolder(false);
-      setFolderAnalysisProgress(null);
-      setDjFolderFiles(hydrated);
-      setDjFolderVerified(true);
-
-      if (diff.hasBaseline) {
-        setFolderDiffSummary(diff);
-        const changedCount =
-          diff.addedPaths.length + diff.modifiedPaths.length + diff.removedPaths.length;
-
-        if (changedCount > 0) {
-          const parts: string[] = [];
-          if (diff.addedPaths.length > 0) parts.push(`+${diff.addedPaths.length} added`);
-          if (diff.modifiedPaths.length > 0) parts.push(`${diff.modifiedPaths.length} modified`);
-          if (diff.removedPaths.length > 0) parts.push(`${diff.removedPaths.length} removed`);
-          setStatusNotice(`"${scan.folderName}" updated (${parts.join(', ')}).`);
-
-          if (diff.addedPaths.length > 0 || diff.modifiedPaths.length > 0) {
-            const changedSet = new Set(
-              [...diff.addedPaths, ...diff.modifiedPaths].map((p) => p.toLowerCase())
-            );
-            const changedUncached = hydrated.filter(
-              (f) =>
-                changedSet.has(f.relativePath.toLowerCase()) && !f.analysis && !f.analysisError
-            );
-            if (changedUncached.length > 0) {
-              startFolderAnalysisRef.current(changedUncached);
-            }
-          }
-        } else if (!options.isStartup) {
-          setStatusNotice(
-            `Rescanned "${scan.folderName}" — up to date (${hydrated.length} audio ${
-              hydrated.length === 1 ? 'file' : 'files'
-            }).`
-          );
-        }
-      } else {
-        setFolderDiffSummary(null);
-        if (!options.isStartup) {
-          setStatusNotice(
-            `Rescanned "${scan.folderName}" (${hydrated.length} audio ${
-              hydrated.length === 1 ? 'file' : 'files'
-            } indexed).`
-          );
-        }
-      }
-
-      return hydrated;
-    },
-    []
-  );
-
-  // Check for persisted DJ Folder handle (or Desktop folder path) and IndexedDB autosave on mount
+  // Check for persisted DJ Folder handles (or Desktop folder paths) and IndexedDB autosave on mount
   useEffect(() => {
     let cancelled = false;
     (async () => {
       const desktopApi = getDesktopApi();
-      const [savedHandle, savedManifest, desktopSettings] = await Promise.all([
-        desktopApi ? Promise.resolve(null) : loadDjFolderHandle(),
+      const [savedHandles, savedManifest, desktopSettings] = await Promise.all([
+        desktopApi ? Promise.resolve([] as PersistedDjFolderHandle[]) : loadDjFolderHandles(),
         loadAutosaveManifest(),
-        desktopApi ? desktopApi.loadSettings() : Promise.resolve({} as { djFolderPath?: string }),
+        desktopApi
+          ? desktopApi.loadSettings()
+          : Promise.resolve({} as { djFolderPath?: string; djFolderPaths?: string[] }),
       ]);
       if (cancelled) return;
 
-      if (desktopApi && desktopSettings.djFolderPath) {
-        try {
-          await scanDesktopFolderAndDetectChanges(desktopSettings.djFolderPath, {
-            isStartup: true,
-            isCancelled: () => cancelled,
-          });
-        } catch {
-          if (!cancelled) setDjFolderVerified(false);
-        }
-      } else if (savedHandle) {
-        setDjFolderHandle(savedHandle);
-        setDjFolderName(savedHandle.name);
-        try {
-          await scanHandleAndDetectChanges(savedHandle, {
+      if (desktopApi) {
+        const rawPaths =
+          Array.isArray(desktopSettings.djFolderPaths) && desktopSettings.djFolderPaths.length > 0
+            ? desktopSettings.djFolderPaths
+            : desktopSettings.djFolderPath
+            ? [desktopSettings.djFolderPath]
+            : [];
+        const uniquePaths = Array.from(
+          new Map(rawPaths.filter(Boolean).map((p) => [p.toLowerCase(), p])).values()
+        );
+        if (uniquePaths.length > 0) {
+          const initialRecords: LinkedFolderRecord[] = uniquePaths.map((folderPath, idx) => ({
+            id: `desktop-${idx}-${folderPath.toLowerCase()}`,
+            name: folderPath.split(/[\\/]/).filter(Boolean).pop() ?? folderPath,
+            handle: null,
+            desktopPath: folderPath,
+            addedAt: Date.now() + idx,
+            needsPermission: false,
+            verified: false,
+            files: [],
+          }));
+          setLinkedFolders(initialRecords);
+          await scanFoldersAndDetectChanges(initialRecords, {
             requestPermission: false,
             isStartup: true,
             isCancelled: () => cancelled,
           });
-        } catch {
-          // Folder may have been moved, renamed, or temporarily unavailable
-          if (!cancelled) setDjFolderVerified(false);
         }
+      } else if (savedHandles.length > 0) {
+        const initialRecords: LinkedFolderRecord[] = savedHandles.map((entry) => ({
+          id: entry.id,
+          name: entry.name,
+          handle: entry.handle,
+          addedAt: entry.addedAt,
+          needsPermission: false,
+          verified: false,
+          files: [],
+        }));
+        setLinkedFolders(initialRecords);
+        await scanFoldersAndDetectChanges(initialRecords, {
+          requestPermission: false,
+          isStartup: true,
+          isCancelled: () => cancelled,
+        });
       }
       if (!cancelled) {
         setDjFolderChecked(true);
@@ -667,7 +794,7 @@ function AppStudio() {
       folderAnalysisSessionRef.current += 1;
       playlistRescanSessionRef.current += 1;
     };
-  }, [scanHandleAndDetectChanges]);
+  }, [scanFoldersAndDetectChanges]);
 
   // Debounced IndexedDB autosave (skips 60fps playheadSec / isPlaying updates)
   useEffect(() => {
@@ -680,7 +807,8 @@ function AppStudio() {
         projectName,
         nleProjectRef.current,
         tracksRef.current,
-        djFolderName ?? undefined
+        djFolderName ?? undefined,
+        djFolderNames
       );
       void saveAutosaveManifest(manifest);
     }, 1200);
@@ -689,6 +817,7 @@ function AppStudio() {
   }, [
     projectName,
     djFolderName,
+    djFolderNames,
     tracks,
     nleProject.masterBpm,
     nleProject.masterVolume,
@@ -774,33 +903,33 @@ function AppStudio() {
   /** Imports audio files discovered inside a DJ Folder, deduplicating against existing crate tracks. */
   const importFolderFilesIntoCrate = useCallback(
     async (folderFiles: FolderAudioFile[], folderTitle?: string | null) => {
-      if (folderTitle) setDjFolderName(folderTitle);
       const hydratedFolderFiles = await hydrateFolderFilesWithCache(folderFiles);
 
-      // Merge into current djFolderFiles when importing a subset from the folder panel
-      setDjFolderFiles((prev) => {
-        if (prev.length === 0 || hydratedFolderFiles.length >= prev.length) {
-          return hydratedFolderFiles;
-        }
-        const byRel = new Map(
-          hydratedFolderFiles.map((f) => [f.relativePath.toLowerCase(), f])
-        );
-        return prev.map((existingItem) => byRel.get(existingItem.relativePath.toLowerCase()) ?? existingItem);
+      // Sync cached analysis back into any matching indexed folder entries
+      const byFileKey = new Map(hydratedFolderFiles.map((f) => [getFolderFileKey(f), f]));
+      updateIndexedFolderFiles((existingItem) => {
+        const matched = byFileKey.get(getFolderFileKey(existingItem));
+        return matched && matched.analysis && !existingItem.analysis
+          ? { ...existingItem, analysis: matched.analysis }
+          : existingItem;
       });
 
       const existing = tracksRef.current;
       const existingKeys = new Set(
         existing.map((t) =>
           t.relativePath
-            ? `rel:${t.relativePath.toLowerCase()}`
+            ? `rel:${t.relativePath.toLowerCase()}::${t.fileSize}`
             : `name:${t.fileName.toLowerCase()}::${t.fileSize}`
         )
       );
+      const existingNameSize = new Set(
+        existing.map((t) => `${t.fileName.toLowerCase()}::${t.fileSize}`)
+      );
 
       const newFiles = hydratedFolderFiles.filter((ff) => {
-        const relKey = `rel:${ff.relativePath.toLowerCase()}`;
-        const nameKey = `name:${ff.fileName.toLowerCase()}::${ff.fileSize}`;
-        return !existingKeys.has(relKey) && !existingKeys.has(nameKey);
+        const relKey = `rel:${ff.relativePath.toLowerCase()}::${ff.fileSize}`;
+        const nameKey = `${ff.fileName.toLowerCase()}::${ff.fileSize}`;
+        return !existingKeys.has(relKey) && !existingNameSize.has(nameKey);
       });
 
       if (newFiles.length === 0) {
@@ -847,10 +976,9 @@ function AppStudio() {
               analyzedAt: Date.now(),
             };
             void saveCachedTrackAnalysis(getFolderFileCacheKey(item), meta);
-            setDjFolderFiles((prev) =>
-              prev.map((f) =>
-                f.relativePath === item.relativePath ? { ...f, analysis: meta } : f
-              )
+            const itemKey = getFolderFileKey(item);
+            updateIndexedFolderFiles((f) =>
+              getFolderFileKey(f) === itemKey ? { ...f, analysis: meta } : f
             );
           }
         } catch {
@@ -875,7 +1003,7 @@ function AppStudio() {
         );
       }
     },
-    []
+    [updateIndexedFolderFiles]
   );
 
   /** Commits a hydrated SavedProjectManifest and its resolved TrackAssets into active workspace state. */
@@ -888,9 +1016,6 @@ function AppStudio() {
       const sorted = [...resolvedAssets].sort((a, b) => a.orderIndex - b.orderIndex);
       setTracks(sorted);
       setProjectName(manifest.projectName);
-      if (manifest.djFolderName && !djFolderName) {
-        setDjFolderName(manifest.djFolderName);
-      }
       const loadedPlayheadSec = Math.max(0, manifest.project.playheadSec ?? 0);
       playheadAnchorSecRef.current = loadedPlayheadSec;
       const hydratedProject: NleProjectState = {
@@ -910,13 +1035,13 @@ function AppStudio() {
       setPendingAutosave(null);
       setRelinkModalOpen(false);
       setPendingManifest(null);
-      setPendingHandleForModal(null);
+      setPendingHandlesForModal([]);
       setRelinkResolvedMap(new Map());
       setRelinkMissingTracks([]);
       setRelinkProgressText(null);
       setStatusNotice(`Loaded "${manifest.projectName}" (${sorted.length} tracks ready).`);
     },
-    [djFolderName]
+    []
   );
 
   /** Decodes matched SerializedTrackRefs using a given FolderAudioFile list, updating modal/workspace state. */
@@ -1011,40 +1136,112 @@ function AppStudio() {
 
       // 2. If we already have indexed DJ Folder files in memory, match against them immediately
       if (djFolderFiles.length > 0) {
-        setPendingHandleForModal(null);
+        const pendingPerm = linkedFoldersRef.current
+          .filter(
+            (f): f is LinkedFolderRecord & { handle: DirectoryHandleLike } =>
+              f.handle !== null && f.needsPermission
+          )
+          .map((f) => ({ id: f.id, name: f.name, handle: f.handle, addedAt: f.addedAt }));
+        setPendingHandlesForModal(pendingPerm);
         await resolveManifestAgainstFiles(manifest, djFolderFiles, initialResolved, true);
         return;
       }
 
-      // 2b. On Desktop (Electron), check the saved DJ Folder path directly on disk
+      // 2b. On Desktop (Electron), check all saved DJ Folder paths directly on disk
       const desktopApi = getDesktopApi();
       if (desktopApi) {
-        const folderPath = desktopDjFolderPath ?? (await desktopApi.loadSettings()).djFolderPath;
-        if (folderPath) {
-          const scanned = await scanDesktopFolderAndDetectChanges(folderPath, { isStartup: false });
-          if (scanned && scanned.length > 0) {
-            setPendingHandleForModal(null);
+        const settings = await desktopApi.loadSettings();
+        const rawPaths =
+          Array.isArray(settings.djFolderPaths) && settings.djFolderPaths.length > 0
+            ? settings.djFolderPaths
+            : settings.djFolderPath
+            ? [settings.djFolderPath]
+            : [];
+        const uniquePaths = Array.from(
+          new Map(rawPaths.filter(Boolean).map((p) => [p.toLowerCase(), p])).values()
+        );
+        if (uniquePaths.length > 0) {
+          const desktopRecords: LinkedFolderRecord[] = uniquePaths.map((folderPath, idx) => ({
+            id: `desktop-${idx}-${folderPath.toLowerCase()}`,
+            name: folderPath.split(/[\\/]/).filter(Boolean).pop() ?? folderPath,
+            handle: null,
+            desktopPath: folderPath,
+            addedAt: Date.now() + idx,
+            needsPermission: false,
+            verified: false,
+            files: [],
+          }));
+          setLinkedFolders(desktopRecords);
+          const scanned = await scanFoldersAndDetectChanges(desktopRecords, {
+            requestPermission: false,
+            isStartup: false,
+          });
+          setDjFolderChecked(true);
+          if (scanned.length > 0) {
+            setPendingHandlesForModal([]);
             await resolveManifestAgainstFiles(manifest, scanned, initialResolved, true);
             return;
           }
         }
       }
 
-      // 3. Check persisted FileSystemDirectoryHandle permission
-      const handle = djFolderHandle ?? (await loadDjFolderHandle());
-      if (handle) {
-        setDjFolderHandle(handle);
-        setDjFolderName(handle.name);
-        const perm = await verifyFolderPermission(handle, false);
-        if (perm === 'granted') {
-          const scanned = await scanDirectoryHandle(handle);
-          setDjFolderFiles(scanned);
-          setPendingHandleForModal(null);
-          await resolveManifestAgainstFiles(manifest, scanned, initialResolved, true);
+      // 3. Check persisted FileSystemDirectoryHandles permissions (Web)
+      const existingHandleEntries: PersistedDjFolderHandle[] = linkedFoldersRef.current
+        .filter((f): f is LinkedFolderRecord & { handle: DirectoryHandleLike } => f.handle !== null)
+        .map((f) => ({ id: f.id, name: f.name, handle: f.handle, addedAt: f.addedAt }));
+      const persistedHandles =
+        existingHandleEntries.length > 0 ? existingHandleEntries : await loadDjFolderHandles();
+
+      if (persistedHandles.length > 0) {
+        const grantedFiles: FolderAudioFile[] = [];
+        const promptHandles: PersistedDjFolderHandle[] = [];
+        const nextRecords: LinkedFolderRecord[] = [];
+
+        for (const entry of persistedHandles) {
+          const perm = await verifyFolderPermission(entry.handle, false);
+          if (perm === 'granted') {
+            const scanned = await scanDirectoryHandle(entry.handle, {
+              folderId: entry.id,
+              folderName: entry.name,
+            });
+            const hydrated = await hydrateFolderFilesWithCache(scanned);
+            grantedFiles.push(...hydrated);
+            nextRecords.push({
+              id: entry.id,
+              name: entry.name,
+              handle: entry.handle,
+              addedAt: entry.addedAt,
+              needsPermission: false,
+              verified: true,
+              files: hydrated,
+            });
+          } else {
+            if (perm === 'prompt') {
+              promptHandles.push(entry);
+            }
+            nextRecords.push({
+              id: entry.id,
+              name: entry.name,
+              handle: entry.handle,
+              addedAt: entry.addedAt,
+              needsPermission: perm === 'prompt',
+              verified: false,
+              files: [],
+            });
+          }
+        }
+
+        setLinkedFolders(nextRecords);
+        setDjFolderChecked(true);
+
+        if (grantedFiles.length > 0) {
+          setPendingHandlesForModal(promptHandles);
+          await resolveManifestAgainstFiles(manifest, grantedFiles, initialResolved, true);
           return;
         }
-        if (perm === 'prompt') {
-          setPendingHandleForModal(handle);
+
+        if (promptHandles.length > 0) {
+          setPendingHandlesForModal(promptHandles);
           setRelinkResolvedMap(initialResolved);
           setRelinkMissingTracks(
             manifest.trackRefs
@@ -1056,8 +1253,8 @@ function AppStudio() {
         }
       }
 
-      // 4. Otherwise prompt user to select their DJ Folder or locate missing files
-      setPendingHandleForModal(null);
+      // 4. Otherwise prompt user to select their DJ Folder(s) or locate missing files
+      setPendingHandlesForModal([]);
       setRelinkResolvedMap(initialResolved);
       setRelinkMissingTracks(
         manifest.trackRefs
@@ -1068,38 +1265,74 @@ function AppStudio() {
     },
     [
       commitLoadedProject,
-      desktopDjFolderPath,
       djFolderFiles,
-      djFolderHandle,
       resolveManifestAgainstFiles,
-      scanDesktopFolderAndDetectChanges,
+      scanFoldersAndDetectChanges,
     ]
   );
 
-  /** Triggers folder selection via native Desktop picker (Electron) or File System Access API (Web). */
+  /** Triggers folder selection via native Desktop picker (Electron) or File System Access API (Web), adding to linked folders. */
   const triggerPickDjFolder = useCallback(
     async (mode: 'crate' | 'relink') => {
       directoryFallbackModeRef.current = mode;
 
-      // Desktop (Electron): native Windows folder dialog with persistent disk path & cache
+      // Desktop (Electron): native folder dialog with persistent disk path & cache
       const desktopApi = getDesktopApi();
       if (desktopApi) {
         try {
           const pickedPath = await desktopApi.pickDjFolder();
           if (!pickedPath) return;
-          const hydrated = await scanDesktopFolderAndDetectChanges(pickedPath, {
-            isStartup: false,
-          });
-          if (!hydrated) return;
+
+          const currentRecords = linkedFoldersRef.current;
+          const existingRecord = currentRecords.find(
+            (r) => r.desktopPath && r.desktopPath.toLowerCase() === pickedPath.toLowerCase()
+          );
+          const folderId = existingRecord?.id ?? createDjFolderId();
+          const scan = await scanDesktopDjFolder(pickedPath);
+          if (!scan) return;
+
+          const taggedFiles = scan.files.map((f) => ({
+            ...f,
+            folderId,
+            folderName: scan.folderName,
+          }));
+          const hydrated = await hydrateFolderFilesWithCache(taggedFiles);
+          await saveDjFolderSnapshotById(folderId, scan.folderName, hydrated);
+
+          const nextRecord: LinkedFolderRecord = {
+            id: folderId,
+            name: scan.folderName,
+            handle: null,
+            desktopPath: scan.folderPath,
+            addedAt: existingRecord?.addedAt ?? Date.now(),
+            needsPermission: false,
+            verified: true,
+            files: hydrated,
+          };
+
+          const nextRecords = existingRecord
+            ? currentRecords.map((rec) => (rec.id === folderId ? nextRecord : rec))
+            : [...currentRecords, nextRecord];
+
+          persistHandlesFromRecords(nextRecords);
+          folderAnalysisSessionRef.current += 1;
+          setIsAnalyzingFolder(false);
+          setFolderAnalysisProgress(null);
+          setFolderDiffSummary(null);
+          setLinkedFolders(nextRecords);
           setDjFolderChecked(true);
+
+          const combinedFiles = nextRecords.flatMap((rec) => rec.files);
           if (mode === 'crate') {
             setStatusNotice(
               hydrated.length > 0
-                ? `Indexed ${hydrated.length} audio ${hydrated.length === 1 ? 'file' : 'files'} in "${pickedPath.split(/[\\/]/).pop() ?? pickedPath}".`
-                : `No supported audio files found in that folder.`
+                ? `${existingRecord ? 'Refreshed' : 'Added'} "${scan.folderName}" (${hydrated.length} audio ${
+                    hydrated.length === 1 ? 'file' : 'files'
+                  }).`
+                : `No supported audio files found in "${scan.folderName}".`
             );
           } else if (pendingManifest) {
-            await resolveManifestAgainstFiles(pendingManifest, hydrated, relinkResolvedMap, true);
+            await resolveManifestAgainstFiles(pendingManifest, combinedFiles, relinkResolvedMap, true);
           }
           return;
         } catch (err) {
@@ -1114,30 +1347,56 @@ function AppStudio() {
         const handle = await pickDjFolderHandle();
         if (!handle) return; // User cancelled
 
-        setDjFolderHandle(handle);
-        setDjFolderName(handle.name);
-        setFolderNeedsPermission(false);
-        setFolderDiffSummary(null);
-        setPendingHandleForModal(null);
+        const currentRecords = linkedFoldersRef.current;
+        let existingRecord: LinkedFolderRecord | undefined;
+        for (const rec of currentRecords) {
+          if (rec.handle && (await isSameDirectoryHandle(rec.handle, handle))) {
+            existingRecord = rec;
+            break;
+          }
+        }
 
-        const scanned = await scanDirectoryHandle(handle);
+        const folderId = existingRecord?.id ?? createDjFolderId();
+        const folderName = handle.name;
+        const scanned = await scanDirectoryHandle(handle, { folderId, folderName });
         const hydrated = await hydrateFolderFilesWithCache(scanned);
-        await saveDjFolderSnapshot(handle.name, hydrated);
+        await saveDjFolderSnapshotById(folderId, folderName, hydrated);
+
+        const nextRecord: LinkedFolderRecord = {
+          id: folderId,
+          name: folderName,
+          handle,
+          addedAt: existingRecord?.addedAt ?? Date.now(),
+          needsPermission: false,
+          verified: true,
+          files: hydrated,
+        };
+
+        const nextRecords = existingRecord
+          ? currentRecords.map((rec) => (rec.id === folderId ? nextRecord : rec))
+          : [...currentRecords, nextRecord];
+
+        persistHandlesFromRecords(nextRecords);
         folderAnalysisSessionRef.current += 1;
         setIsAnalyzingFolder(false);
         setFolderAnalysisProgress(null);
-        setDjFolderFiles(hydrated);
-        setDjFolderVerified(true);
+        setFolderDiffSummary(null);
+        setPendingHandlesForModal((prev) => prev.filter((h) => h.id !== folderId));
+        setLinkedFolders(nextRecords);
         setDjFolderChecked(true);
+
+        const combinedFiles = nextRecords.flatMap((rec) => rec.files);
 
         if (mode === 'crate') {
           setStatusNotice(
             hydrated.length > 0
-              ? `Indexed ${hydrated.length} audio ${hydrated.length === 1 ? 'file' : 'files'} in "${handle.name}". Click "Scan BPM/Key" to pre-analyze compatibility before importing.`
-              : `No supported audio files found in "${handle.name}".`
+              ? `${existingRecord ? 'Refreshed' : 'Added'} "${folderName}" (${hydrated.length} audio ${
+                  hydrated.length === 1 ? 'file' : 'files'
+                }). Click "Scan BPM/Key" to pre-analyze compatibility before importing.`
+              : `No supported audio files found in "${folderName}".`
           );
         } else if (pendingManifest) {
-          await resolveManifestAgainstFiles(pendingManifest, hydrated, relinkResolvedMap, true);
+          await resolveManifestAgainstFiles(pendingManifest, combinedFiles, relinkResolvedMap, true);
         }
       } catch (err) {
         if (err instanceof DjFolderPickerUnavailableError) {
@@ -1149,82 +1408,184 @@ function AppStudio() {
         }
       }
     },
-    [pendingManifest, relinkResolvedMap, resolveManifestAgainstFiles, scanDesktopFolderAndDetectChanges]
+    [pendingManifest, persistHandlesFromRecords, relinkResolvedMap, resolveManifestAgainstFiles]
   );
 
   const handleDirectoryFallbackChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const fileList = e.target.files;
     if (!fileList || fileList.length === 0) return;
-    const { folderName, files } = scanFileListFromDirectoryInput(fileList);
+
+    const currentRecords = linkedFoldersRef.current;
+    const tempScan = scanFileListFromDirectoryInput(fileList);
     e.target.value = '';
 
-    const hydrated = await hydrateFolderFilesWithCache(files);
-    await saveDjFolderSnapshot(folderName, hydrated);
+    const existingNonHandle = currentRecords.find(
+      (r) =>
+        r.handle === null &&
+        !r.desktopPath &&
+        r.name.toLowerCase() === tempScan.folderName.toLowerCase()
+    );
+    const folderId = existingNonHandle?.id ?? createDjFolderId();
+    const taggedFiles = tempScan.files.map((f) => ({
+      ...f,
+      folderId,
+      folderName: tempScan.folderName,
+    }));
+
+    const hydrated = await hydrateFolderFilesWithCache(taggedFiles);
+    await saveDjFolderSnapshotById(folderId, tempScan.folderName, hydrated);
+
+    const nextRecord: LinkedFolderRecord = {
+      id: folderId,
+      name: tempScan.folderName,
+      handle: null,
+      addedAt: existingNonHandle?.addedAt ?? Date.now(),
+      needsPermission: false,
+      verified: true,
+      files: hydrated,
+    };
+
+    const nextRecords = existingNonHandle
+      ? currentRecords.map((r) => (r.id === folderId ? nextRecord : r))
+      : [...currentRecords, nextRecord];
+
     folderAnalysisSessionRef.current += 1;
     setIsAnalyzingFolder(false);
     setFolderAnalysisProgress(null);
-    setFolderNeedsPermission(false);
     setFolderDiffSummary(null);
-    setDjFolderHandle(null);
-    setDjFolderName(folderName);
-    setDjFolderFiles(hydrated);
-    setDjFolderVerified(true);
+    setLinkedFolders(nextRecords);
     setDjFolderChecked(true);
+
+    const combinedFiles = nextRecords.flatMap((r) => r.files);
 
     if (directoryFallbackModeRef.current === 'crate') {
       setStatusNotice(
         hydrated.length > 0
-          ? `Indexed ${hydrated.length} audio ${hydrated.length === 1 ? 'file' : 'files'} in "${folderName}". Click "Scan BPM/Key" to pre-analyze compatibility before importing.`
-          : `No supported audio files found in "${folderName}".`
+          ? `${existingNonHandle ? 'Refreshed' : 'Added'} "${tempScan.folderName}" (${hydrated.length} audio ${
+              hydrated.length === 1 ? 'file' : 'files'
+            }). Click "Scan BPM/Key" to pre-analyze compatibility before importing.`
+          : `No supported audio files found in "${tempScan.folderName}".`
       );
     } else if (pendingManifest) {
-      await resolveManifestAgainstFiles(pendingManifest, hydrated, relinkResolvedMap, true);
+      await resolveManifestAgainstFiles(pendingManifest, combinedFiles, relinkResolvedMap, true);
     }
   };
 
-  const handleSyncDjFolder = useCallback(async () => {
-    if (desktopDjFolderPath) {
-      try {
-        await scanDesktopFolderAndDetectChanges(desktopDjFolderPath, { isStartup: false });
-      } catch (err) {
-        setImportError(
-          err instanceof Error ? err.message : 'Could not rescan the linked DJ Folder.'
-        );
-      }
-      return;
-    }
-    if (!djFolderHandle) return;
+  const handleSyncDjFolders = useCallback(async () => {
+    const scannable = linkedFoldersRef.current.filter(
+      (f) => f.handle !== null || Boolean(f.desktopPath)
+    );
+    if (scannable.length === 0) return;
     try {
-      await scanHandleAndDetectChanges(djFolderHandle, {
+      await scanFoldersAndDetectChanges(scannable, {
         requestPermission: true,
         isStartup: false,
       });
     } catch (err) {
       setImportError(
-        err instanceof Error ? err.message : 'Could not rescan the linked DJ Folder.'
+        err instanceof Error ? err.message : 'Could not rescan the linked DJ Folders.'
       );
     }
-  }, [desktopDjFolderPath, djFolderHandle, scanDesktopFolderAndDetectChanges, scanHandleAndDetectChanges]);
+  }, [scanFoldersAndDetectChanges]);
 
-  const handleIndexDroppedDjFolder = useCallback(
-    (folderFiles: FolderAudioFile[], folderTitle?: string | null) => {
+  const handleReconnectDjFolder = useCallback(
+    async (folderId?: string) => {
+      const targets = folderId
+        ? linkedFoldersRef.current.filter(
+            (f) => f.id === folderId && (f.handle !== null || Boolean(f.desktopPath))
+          )
+        : linkedFoldersRef.current.filter(
+            (f) => (f.handle !== null || Boolean(f.desktopPath)) && f.needsPermission
+          );
+      const effectiveTargets =
+        targets.length > 0
+          ? targets
+          : linkedFoldersRef.current.filter((f) => f.handle !== null || Boolean(f.desktopPath));
+      if (effectiveTargets.length === 0) return;
+      try {
+        await scanFoldersAndDetectChanges(effectiveTargets, {
+          requestPermission: true,
+          isStartup: false,
+        });
+      } catch (err) {
+        setImportError(
+          err instanceof Error ? err.message : 'Could not reconnect the linked DJ Folder.'
+        );
+      }
+    },
+    [scanFoldersAndDetectChanges]
+  );
+
+  const handleRemoveDjFolder = useCallback(
+    (folderId: string) => {
+      const target = linkedFoldersRef.current.find((f) => f.id === folderId);
+      if (!target) return;
+
       folderAnalysisSessionRef.current += 1;
       setIsAnalyzingFolder(false);
       setFolderAnalysisProgress(null);
-      setFolderNeedsPermission(false);
+
+      const nextRecords = linkedFoldersRef.current.filter((f) => f.id !== folderId);
+      setLinkedFolders(nextRecords);
+      persistHandlesFromRecords(nextRecords);
+      void deleteDjFolderSnapshotById(folderId);
+      setStatusNotice(`Removed "${target.name}" from DJ Folders.`);
+    },
+    [persistHandlesFromRecords]
+  );
+
+  const handleIndexDroppedDjFolders = useCallback(
+    (droppedGroups: DroppedFolderGroup[]) => {
+      if (droppedGroups.length === 0) return;
+      folderAnalysisSessionRef.current += 1;
+      setIsAnalyzingFolder(false);
+      setFolderAnalysisProgress(null);
       setFolderDiffSummary(null);
-      setDjFolderHandle(null);
-      if (folderTitle) setDjFolderName(folderTitle);
+
       void (async () => {
-        const hydrated = await hydrateFolderFilesWithCache(folderFiles);
-        if (folderTitle) {
-          await saveDjFolderSnapshot(folderTitle, hydrated);
+        let nextRecords = [...linkedFoldersRef.current];
+        let totalAddedFiles = 0;
+
+        for (const group of droppedGroups) {
+          const existingNonHandle = nextRecords.find(
+            (r) =>
+              r.handle === null &&
+              !r.desktopPath &&
+              r.name.toLowerCase() === group.folderName.toLowerCase()
+          );
+          const folderId = existingNonHandle?.id ?? createDjFolderId();
+          const tagged = group.files.map((f) => ({
+            ...f,
+            folderId,
+            folderName: group.folderName,
+          }));
+          const hydrated = await hydrateFolderFilesWithCache(tagged);
+          await saveDjFolderSnapshotById(folderId, group.folderName, hydrated);
+          totalAddedFiles += hydrated.length;
+
+          const record: LinkedFolderRecord = {
+            id: folderId,
+            name: group.folderName,
+            handle: null,
+            addedAt: existingNonHandle?.addedAt ?? Date.now(),
+            needsPermission: false,
+            verified: true,
+            files: hydrated,
+          };
+
+          nextRecords = existingNonHandle
+            ? nextRecords.map((r) => (r.id === folderId ? record : r))
+            : [...nextRecords, record];
         }
-        setDjFolderFiles(hydrated);
-        setDjFolderVerified(true);
+
+        setLinkedFolders(nextRecords);
         setDjFolderChecked(true);
+        const label =
+          droppedGroups.length === 1
+            ? `"${droppedGroups[0].folderName}"`
+            : `${droppedGroups.length} folders`;
         setStatusNotice(
-          `Indexed ${hydrated.length} audio ${hydrated.length === 1 ? 'file' : 'files'} from "${folderTitle ?? 'Dropped Folder'}".`
+          `Indexed ${totalAddedFiles} audio ${totalAddedFiles === 1 ? 'file' : 'files'} from ${label}.`
         );
       })();
     },
@@ -1304,10 +1665,9 @@ function AppStudio() {
             };
             await saveCachedTrackAnalysis(getFolderFileCacheKey(item), meta);
             if (folderAnalysisSessionRef.current !== sessionId) return;
-            setDjFolderFiles((prev) =>
-              prev.map((f) =>
-                f.relativePath === item.relativePath ? { ...f, analysis: meta } : f
-              )
+            const itemKey = getFolderFileKey(item);
+            updateIndexedFolderFiles((f) =>
+              getFolderFileKey(f) === itemKey ? { ...f, analysis: meta } : f
             );
           } else {
             try {
@@ -1317,12 +1677,11 @@ function AppStudio() {
                   : await analyzeAudioFileMeta(item, ctx, forceRescan);
               if (folderAnalysisSessionRef.current !== sessionId) return;
               await saveCachedTrackAnalysis(getFolderFileCacheKey(item), meta);
-              setDjFolderFiles((prev) =>
-                prev.map((f) =>
-                  f.relativePath === item.relativePath
-                    ? { ...f, analysis: meta, analysisError: false }
-                    : f
-                )
+              const itemKey = getFolderFileKey(item);
+              updateIndexedFolderFiles((f) =>
+                getFolderFileKey(f) === itemKey
+                  ? { ...f, analysis: meta, analysisError: false }
+                  : f
               );
 
               if (inPlaylist) {
@@ -1351,10 +1710,9 @@ function AppStudio() {
               }
             } catch {
               if (folderAnalysisSessionRef.current !== sessionId) return;
-              setDjFolderFiles((prev) =>
-                prev.map((f) =>
-                  f.relativePath === item.relativePath ? { ...f, analysisError: true } : f
-                )
+              const itemKey = getFolderFileKey(item);
+              updateIndexedFolderFiles((f) =>
+                getFolderFileKey(f) === itemKey ? { ...f, analysisError: true } : f
               );
             }
           }
@@ -1400,13 +1758,13 @@ function AppStudio() {
                 ? ` (${protectedCount} manual ${protectedCount === 1 ? 'beatgrid' : 'beatgrids'} preserved)`
                 : '';
             setStatusNotice(
-              `Re-scanned BPM & Key for ${done} ${done === 1 ? 'track' : 'tracks'} in DJ Folder${preservedSuffix}.`
+              `Re-scanned BPM & Key for ${done} ${done === 1 ? 'track' : 'tracks'} in DJ Folders${preservedSuffix}.`
             );
           }
         }
       })();
     },
-    []
+    [updateIndexedFolderFiles]
   );
 
   startFolderAnalysisRef.current = handleStartFolderAnalysis;
@@ -1510,10 +1868,8 @@ function AppStudio() {
           for (const f of matchedFolderFiles) {
             void saveCachedTrackAnalysis(getFolderFileCacheKey(f), meta);
           }
-          setDjFolderFiles((prev) =>
-            prev.map((f) =>
-              isMatchingFolderFile(f) ? { ...f, analysis: meta, analysisError: false } : f
-            )
+          updateIndexedFolderFiles((f) =>
+            isMatchingFolderFile(f) ? { ...f, analysis: meta, analysisError: false } : f
           );
         } else if (typeof track.lastModified === 'number') {
           void saveCachedTrackAnalysis(
@@ -1572,29 +1928,66 @@ function AppStudio() {
         `Re-scanned BPM, beat grid & Key for ${done} playlist ${done === 1 ? 'track' : 'tracks'}${preservedSuffix}.`
       );
     })();
-  }, []);
+  }, [updateIndexedFolderFiles]);
 
   const handleGrantPendingFolderPermission = useCallback(async () => {
-    if (!pendingHandleForModal || !pendingManifest) return;
-    const perm = await verifyFolderPermission(pendingHandleForModal, true);
-    if (perm !== 'granted') {
+    if (pendingHandlesForModal.length === 0 || !pendingManifest) return;
+    let grantedAny = false;
+    const updatesById = new Map<string, Partial<LinkedFolderRecord>>();
+    const allAdded: string[] = [];
+    const allModified: string[] = [];
+    const allRemoved: string[] = [];
+    let hasAnyBaseline = false;
+
+    for (const entry of pendingHandlesForModal) {
+      const perm = await verifyFolderPermission(entry.handle, true);
+      if (perm !== 'granted') continue;
+      grantedAny = true;
+      const scanned = await scanDirectoryHandle(entry.handle, {
+        folderId: entry.id,
+        folderName: entry.name,
+      });
+      const hydrated = await hydrateFolderFilesWithCache(scanned);
+      const prevSnapshot = await loadDjFolderSnapshotById(entry.id);
+      const diff = diffFolderSnapshots(prevSnapshot, entry.name, hydrated, entry.id);
+      await saveDjFolderSnapshotById(entry.id, entry.name, hydrated);
+      if (diff.hasBaseline) {
+        hasAnyBaseline = true;
+        allAdded.push(...diff.addedPaths);
+        allModified.push(...diff.modifiedPaths);
+        allRemoved.push(...diff.removedPaths);
+      }
+      updatesById.set(entry.id, {
+        needsPermission: false,
+        verified: true,
+        files: hydrated,
+      });
+    }
+
+    setPendingHandlesForModal([]);
+    if (!grantedAny) {
       setImportError('Folder access permission was denied. You can still select a folder manually.');
-      setPendingHandleForModal(null);
       return;
     }
-    setPendingHandleForModal(null);
-    setFolderNeedsPermission(false);
-    const scanned = await scanDirectoryHandle(pendingHandleForModal);
-    const hydrated = await hydrateFolderFilesWithCache(scanned);
-    const prevSnapshot = await loadDjFolderSnapshot();
-    const diff = diffFolderSnapshots(prevSnapshot, pendingHandleForModal.name, hydrated);
-    await saveDjFolderSnapshot(pendingHandleForModal.name, hydrated);
-    if (diff.hasBaseline) {
-      setFolderDiffSummary(diff);
+
+    const nextRecords = linkedFoldersRef.current.map((folder) => {
+      const patch = updatesById.get(folder.id);
+      return patch ? { ...folder, ...patch } : folder;
+    });
+    setLinkedFolders(nextRecords);
+    if (hasAnyBaseline) {
+      setFolderDiffSummary({
+        hasBaseline: true,
+        addedPaths: allAdded,
+        modifiedPaths: allModified,
+        removedPaths: allRemoved,
+        scannedAt: Date.now(),
+      });
     }
-    setDjFolderFiles(hydrated);
-    await resolveManifestAgainstFiles(pendingManifest, hydrated, relinkResolvedMap, true);
-  }, [pendingHandleForModal, pendingManifest, relinkResolvedMap, resolveManifestAgainstFiles]);
+
+    const allFiles = nextRecords.flatMap((r) => r.files);
+    await resolveManifestAgainstFiles(pendingManifest, allFiles, relinkResolvedMap, true);
+  }, [pendingHandlesForModal, pendingManifest, relinkResolvedMap, resolveManifestAgainstFiles]);
 
   const handleLocateSingleTrack = useCallback(
     async (trackRef: SerializedTrackRef, file: File) => {
@@ -1649,7 +2042,8 @@ function AppStudio() {
       projectName,
       nleProject,
       tracks,
-      djFolderName ?? undefined
+      djFolderName ?? undefined,
+      djFolderNames
     );
     const json = JSON.stringify(manifest, null, 2);
     const safeSlug =
@@ -1686,7 +2080,7 @@ function AppStudio() {
     setLastSavedSignature(sig);
     setStatusNotice(`Saved "${manifest.projectName}.openmix.json" (${manifest.trackRefs.length} track refs).`);
     return true;
-  }, [djFolderName, nleProject, projectName, tracks]);
+  }, [djFolderName, djFolderNames, nleProject, projectName, tracks]);
 
   const handleSaveProject = () => {
     void saveCurrentProjectAsync();
@@ -1793,7 +2187,8 @@ function AppStudio() {
       saveName,
       nleProject,
       tracks,
-      djFolderName ?? undefined
+      djFolderName ?? undefined,
+      djFolderNames
     );
     downloadProjectManifest(manifest);
     let playlistFilename: string | null = null;
@@ -2028,29 +2423,27 @@ function AppStudio() {
               analyzedAt: now,
             });
           }
-          setDjFolderFiles((prev) =>
-            prev.map((f) => {
-              if (!isMatchingFolderFile(f)) return f;
-              return {
-                ...f,
-                analysis: {
-                  bpm,
-                  beatOffsetSec:
-                    hasExplicitOffset || bpmChanged
-                      ? nextBeatOffsetSec
-                      : f.analysis?.beatOffsetSec ?? editedTrack.beatOffsetSec,
-                  manualBeatgrid:
-                    markManualBeatgrid || f.analysis?.manualBeatgrid || editedTrack.manualBeatgrid
-                      ? true
-                      : undefined,
-                  musicalKey,
-                  camelotCode,
-                  duration: f.analysis?.duration ?? editedTrack.duration,
-                  analyzedAt: now,
-                },
-              };
-            })
-          );
+          updateIndexedFolderFiles((f) => {
+            if (!isMatchingFolderFile(f)) return f;
+            return {
+              ...f,
+              analysis: {
+                bpm,
+                beatOffsetSec:
+                  hasExplicitOffset || bpmChanged
+                    ? nextBeatOffsetSec
+                    : f.analysis?.beatOffsetSec ?? editedTrack.beatOffsetSec,
+                manualBeatgrid:
+                  markManualBeatgrid || f.analysis?.manualBeatgrid || editedTrack.manualBeatgrid
+                    ? true
+                    : undefined,
+                musicalKey,
+                camelotCode,
+                duration: f.analysis?.duration ?? editedTrack.duration,
+                analyzedAt: now,
+              },
+            };
+          });
         } else if (typeof editedTrack.lastModified === 'number') {
           // Also cache standalone dropped files (outside a linked DJ Folder) for future mixes
           void saveCachedTrackAnalysis(
@@ -2072,7 +2465,7 @@ function AppStudio() {
         }
       }
     },
-    []
+    [updateIndexedFolderFiles]
   );
 
   const handleUpdateTrackBeatOffset = useCallback(
@@ -2106,23 +2499,21 @@ function AppStudio() {
               analyzedAt: now,
             });
           }
-          setDjFolderFiles((prev) =>
-            prev.map((f) => {
-              if (!isMatchingFolderFile(f)) return f;
-              return {
-                ...f,
-                analysis: {
-                  bpm: f.analysis?.bpm ?? editedTrack.bpm,
-                  beatOffsetSec: safeOffset,
-                  manualBeatgrid: true,
-                  musicalKey: f.analysis?.musicalKey ?? editedTrack.musicalKey,
-                  camelotCode: f.analysis?.camelotCode ?? editedTrack.camelotCode,
-                  duration: f.analysis?.duration ?? editedTrack.duration,
-                  analyzedAt: now,
-                },
-              };
-            })
-          );
+          updateIndexedFolderFiles((f) => {
+            if (!isMatchingFolderFile(f)) return f;
+            return {
+              ...f,
+              analysis: {
+                bpm: f.analysis?.bpm ?? editedTrack.bpm,
+                beatOffsetSec: safeOffset,
+                manualBeatgrid: true,
+                musicalKey: f.analysis?.musicalKey ?? editedTrack.musicalKey,
+                camelotCode: f.analysis?.camelotCode ?? editedTrack.camelotCode,
+                duration: f.analysis?.duration ?? editedTrack.duration,
+                analyzedAt: now,
+              },
+            };
+          });
         } else if (typeof editedTrack.lastModified === 'number') {
           void saveCachedTrackAnalysis(
             getFolderFileCacheKey({
@@ -3399,12 +3790,10 @@ function AppStudio() {
           } flex flex-row overflow-hidden`}
         >
           <DjFolderPanel
-            djFolderName={djFolderName}
+            linkedFolders={linkedFolderSummaries}
             djFolderFiles={djFolderFiles}
             playlistTracks={tracks}
             masterBpm={nleProject.masterBpm}
-            canSyncDjFolder={djFolderHandle !== null || desktopDjFolderPath !== null}
-            folderNeedsPermission={folderNeedsPermission}
             folderDiffSummary={folderDiffSummary}
             importingCount={importingCount}
             isAnalyzingFolder={isAnalyzingFolder}
@@ -3420,15 +3809,16 @@ function AppStudio() {
                 setTimelineCollapsed(false);
               }
             }}
-            onLinkDjFolder={() => void triggerPickDjFolder('crate')}
-            onReconnectDjFolder={() => void handleSyncDjFolder()}
+            onAddDjFolder={() => void triggerPickDjFolder('crate')}
+            onRemoveDjFolder={handleRemoveDjFolder}
+            onReconnectDjFolder={(folderId) => void handleReconnectDjFolder(folderId)}
             onDismissFolderDiff={() => setFolderDiffSummary(null)}
-            onSyncDjFolder={() => void handleSyncDjFolder()}
+            onSyncDjFolders={() => void handleSyncDjFolders()}
             onStartFolderAnalysis={() => handleStartFolderAnalysis()}
             onRescanFolderAnalysis={() => handleStartFolderAnalysis(undefined, true)}
             onStopFolderAnalysis={handleStopFolderAnalysis}
             onAddFilesToPlaylist={(files, name) => void importFolderFilesIntoCrate(files, name)}
-            onDropFolder={handleIndexDroppedDjFolder}
+            onDropFolders={handleIndexDroppedDjFolders}
           />
 
           {!djFolderCollapsed && !playlistCollapsed && (
@@ -3607,7 +3997,11 @@ function AppStudio() {
       <RelinkTracksModal
         isOpen={relinkModalOpen}
         manifest={pendingManifest}
-        pendingHandleName={pendingHandleForModal?.name ?? null}
+        pendingHandleName={
+          pendingHandlesForModal.length > 0
+            ? pendingHandlesForModal.map((h) => h.name).join(', ')
+            : null
+        }
         missingTracks={relinkMissingTracks}
         resolvedCount={relinkResolvedMap.size}
         isProcessing={relinkProcessing}
@@ -3623,7 +4017,7 @@ function AppStudio() {
         onClose={() => {
           setRelinkModalOpen(false);
           setPendingManifest(null);
-          setPendingHandleForModal(null);
+          setPendingHandlesForModal([]);
           setRelinkResolvedMap(new Map());
           setRelinkMissingTracks([]);
           setRelinkProgressText(null);
@@ -3635,15 +4029,21 @@ function AppStudio() {
           pendingAutosaveName={showAutosaveBanner && pendingAutosave ? pendingAutosave.projectName : null}
           pendingAutosaveTrackCount={showAutosaveBanner && pendingAutosave ? pendingAutosave.trackRefs.length : 0}
           djFolderStatus={((): WelcomeDjFolderStatus => {
-            if (!djFolderChecked && !djFolderVerified && !folderNeedsPermission) return 'checking';
-            if (djFolderVerified && djFolderName) return 'ok';
-            if (folderNeedsPermission && djFolderName) return 'needs-permission';
+            const anyPending = linkedFolders.some((f) => f.needsPermission);
+            const anyVerified = linkedFolders.some((f) => f.verified);
+            if (!djFolderChecked && !anyVerified && !anyPending) return 'checking';
+            if (anyPending) return 'needs-permission';
+            if (linkedFolders.length > 0 && anyVerified) return 'ok';
             return 'not-linked';
           })()}
-          djFolderName={djFolderName}
+          djFolders={linkedFolderSummaries}
           djFolderFileCount={djFolderFiles.length}
           onLinkDjFolder={() => void triggerPickDjFolder('crate')}
-          onReconnectDjFolder={djFolderHandle ? () => void handleSyncDjFolder() : undefined}
+          onReconnectDjFolder={
+            linkedFolders.some((f) => f.handle !== null || Boolean(f.desktopPath))
+              ? () => void handleReconnectDjFolder()
+              : undefined
+          }
           onEnterStudio={() => setShowWelcome(false)}
           onLoadMix={() => loadProjectInputRef.current?.click()}
           onResumeAutosave={

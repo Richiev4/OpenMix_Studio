@@ -7,6 +7,7 @@ import {
   detectBpmAndOffsetAroundTime,
   detectMusicalKey,
 } from '../src/audio/analysis';
+import { extractArtistFromReader, type AudioByteReader } from '../src/audio/metadata';
 import { resolveFfmpegPath } from './ffmpegPath';
 import {
   readTrackDiskCache,
@@ -49,6 +50,7 @@ export interface DesktopFolderFileEntry {
   relativePath: string;
   fileSize: number;
   lastModified: number;
+  artist?: string;
   analysis?: {
     bpm: number;
     beatOffsetSec: number;
@@ -686,8 +688,39 @@ export async function persistManualTrackMetaOnDisk(
   }
 }
 
+async function readArtistFromDiskPath(
+  filePath: string,
+  fileSize: number,
+  fileName: string
+): Promise<string | undefined> {
+  if (fileSize < 12) return undefined;
+  let fh: fs.promises.FileHandle | null = null;
+  try {
+    fh = await fs.promises.open(filePath, 'r');
+    const handle = fh;
+    const reader: AudioByteReader = {
+      size: fileSize,
+      async read(offset: number, length: number): Promise<Uint8Array> {
+        if (offset >= fileSize || length <= 0) return new Uint8Array(0);
+        const toRead = Math.min(length, fileSize - offset);
+        const buf = Buffer.allocUnsafe(toRead);
+        const { bytesRead } = await handle.read(buf, 0, toRead, offset);
+        return new Uint8Array(buf.buffer, buf.byteOffset, bytesRead);
+      },
+    };
+    return await extractArtistFromReader(reader, fileName);
+  } catch {
+    return undefined;
+  } finally {
+    if (fh) {
+      await fh.close().catch(() => {});
+    }
+  }
+}
+
 /**
- * Recursively scans a Windows DJ Folder on disk and attaches any disk-cached BPM/Key analysis.
+ * Recursively scans a Windows DJ Folder on disk and attaches any disk-cached BPM/Key analysis
+ * plus embedded Artist metadata tags.
  */
 export async function scanDjFolderOnDisk(folderPath: string): Promise<{
   folderPath: string;
@@ -718,7 +751,10 @@ export async function scanDjFolderOnDisk(folderPath: string): Promise<{
           const stat = await fs.promises.stat(fullPath);
           const fileSize = stat.size;
           const lastModified = Math.round(stat.mtimeMs);
-          const cached = await readTrackDiskCache(entry.name, fileSize, lastModified);
+          const [cached, artist] = await Promise.all([
+            readTrackDiskCache(entry.name, fileSize, lastModified),
+            readArtistFromDiskPath(fullPath, fileSize, entry.name),
+          ]);
           results.push({
             filePath: fullPath,
             mediaUrl: buildMediaUrl(fullPath),
@@ -726,6 +762,7 @@ export async function scanDjFolderOnDisk(folderPath: string): Promise<{
             relativePath: relPath,
             fileSize,
             lastModified,
+            artist,
             analysis: cached
               ? {
                   bpm: cached.bpm,

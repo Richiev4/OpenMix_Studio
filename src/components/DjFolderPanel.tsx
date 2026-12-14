@@ -92,7 +92,7 @@ const ROOT_FOLDER_KEY = '__ROOT__';
 const REF_LAST_PLAYLIST = '__LAST_TRACK__';
 const REF_MASTER_BPM = '__MASTER_BPM__';
 
-type FolderSortKey = 'trackNo' | 'title' | 'bpm' | 'key' | 'length' | 'fit';
+type FolderSortKey = 'trackNo' | 'title' | 'artist' | 'bpm' | 'key' | 'length' | 'fit';
 type SortDirection = 'asc' | 'desc';
 
 /** Extracts the directory path portion of a relative file path. */
@@ -341,6 +341,7 @@ export const DjFolderPanel: React.FC<DjFolderPanelProps> = ({
     interface EnrichedRow {
       trackNo: number;
       displayName: string;
+      artist: string;
       file: FolderAudioFile;
       inPlaylist: boolean;
       meta: {
@@ -389,6 +390,7 @@ export const DjFolderPanel: React.FC<DjFolderPanelProps> = ({
       if (query) {
         const matchesText =
           file.fileName.toLowerCase().includes(query) ||
+          (file.artist?.toLowerCase().includes(query) ?? false) ||
           file.relativePath.toLowerCase().includes(query) ||
           (file.folderName?.toLowerCase().includes(query) ?? false) ||
           (meta
@@ -415,6 +417,7 @@ export const DjFolderPanel: React.FC<DjFolderPanelProps> = ({
       rows.push({
         trackNo: idx + 1,
         displayName: file.fileName.replace(/\.[^/.]+$/, ''),
+        artist: file.artist?.trim() ?? '',
         file,
         inPlaylist,
         meta,
@@ -434,6 +437,17 @@ export const DjFolderPanel: React.FC<DjFolderPanelProps> = ({
           sensitivity: 'base',
         });
         if (cmp !== 0) return cmp * dir;
+      } else if (sortKey === 'artist') {
+        const hasA = a.artist.length > 0;
+        const hasB = b.artist.length > 0;
+        if (hasA !== hasB) return hasA ? -1 : 1;
+        if (hasA && hasB) {
+          const cmp = a.artist.localeCompare(b.artist, undefined, {
+            numeric: true,
+            sensitivity: 'base',
+          });
+          if (cmp !== 0) return cmp * dir;
+        }
       } else if (sortKey === 'bpm') {
         const hasA = a.meta !== null;
         const hasB = b.meta !== null;
@@ -848,7 +862,7 @@ export const DjFolderPanel: React.FC<DjFolderPanelProps> = ({
                 type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search title, folder, BPM, key (e.g. 8A, Am)..."
+                placeholder="Search title, artist, folder, BPM, key (e.g. 8A, Am)..."
                 className="w-full bg-om-base border border-white/[0.08] rounded pl-8 pr-2.5 py-1 text-xs text-om-text placeholder-om-text-icon focus:outline-none focus:border-om-accent/60"
               />
             </div>
@@ -931,6 +945,7 @@ export const DjFolderPanel: React.FC<DjFolderPanelProps> = ({
                 >
                   <option value="trackNo">Sort: Track No</option>
                   <option value="title">Sort: Title</option>
+                  <option value="artist">Sort: Artist</option>
                   <option value="fit">Sort: Best Fit</option>
                   <option value="bpm">Sort: BPM</option>
                   <option value="key">Sort: Key</option>
@@ -1069,11 +1084,11 @@ export const DjFolderPanel: React.FC<DjFolderPanelProps> = ({
 
           {/* Audio Files Table inside Selected DJ Folder(s) */}
           <div className="flex-1 min-w-0 overflow-auto">
-            <div className="min-w-[390px]">
+            <div className="min-w-[514px]">
               {/* Sticky Highlighted Sortable Column Headers */}
               <div
                 role="row"
-                className="sticky top-0 z-10 grid grid-cols-[44px_minmax(130px,1fr)_56px_74px_54px_56px] items-stretch bg-om-elevated/95 backdrop-blur-sm border-b border-white/[0.1] text-[10px] font-mono uppercase tracking-wider"
+                className="sticky top-0 z-10 grid grid-cols-[44px_minmax(130px,1.2fr)_minmax(100px,0.85fr)_56px_74px_54px_56px] items-stretch bg-om-elevated/95 backdrop-blur-sm border-b border-white/[0.1] text-[10px] font-mono uppercase tracking-wider"
               >
                 <button
                   type="button"
@@ -1115,6 +1130,27 @@ export const DjFolderPanel: React.FC<DjFolderPanelProps> = ({
                 >
                   <span className="truncate">Title</span>
                   {renderSortIcon('title')}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => handleSortHeaderClick('artist')}
+                  title="Sort by Artist"
+                  aria-sort={
+                    sortKey === 'artist'
+                      ? sortDirection === 'asc'
+                        ? 'ascending'
+                        : 'descending'
+                      : 'none'
+                  }
+                  className={`group/col px-2.5 py-1.5 flex items-center gap-1 text-left border-r border-white/[0.06] transition-colors cursor-pointer ${
+                    sortKey === 'artist'
+                      ? 'bg-om-accent/15 text-om-accent-bright border-b-2 border-b-om-accent'
+                      : 'bg-white/[0.02] text-om-text-secondary hover:bg-white/[0.06] hover:text-om-text'
+                  }`}
+                >
+                  <span className="truncate">Artist</span>
+                  {renderSortIcon('artist')}
                 </button>
 
                 <button
@@ -1195,7 +1231,7 @@ export const DjFolderPanel: React.FC<DjFolderPanelProps> = ({
                 </div>
               ) : (
                 <div className="divide-y divide-white/[0.05]">
-                  {visibleRows.map(({ trackNo, displayName, file, inPlaylist, meta, compat }) => {
+                  {visibleRows.map(({ trackNo, displayName, artist, file, inPlaylist, meta, compat }) => {
                     const parentDir = getParentFolderPath(file.relativePath);
                     const fileKey = getFolderFileKey(file);
                     const relLower = file.relativePath.toLowerCase();
@@ -1221,7 +1257,7 @@ export const DjFolderPanel: React.FC<DjFolderPanelProps> = ({
                             onAddFilesToPlaylist([file], file.folderName ?? activeScopeName);
                           }
                         }}
-                        className="group grid grid-cols-[44px_minmax(130px,1fr)_56px_74px_54px_56px] items-stretch hover:bg-om-hover transition-colors"
+                        className="group grid grid-cols-[44px_minmax(130px,1.2fr)_minmax(100px,0.85fr)_56px_74px_54px_56px] items-stretch hover:bg-om-hover transition-colors"
                       >
                         {/* Track No */}
                         <div
@@ -1290,6 +1326,20 @@ export const DjFolderPanel: React.FC<DjFolderPanelProps> = ({
                               )}
                             </div>
                           )}
+                        </div>
+
+                        {/* Artist */}
+                        <div
+                          className={`min-w-0 px-2.5 py-2 flex items-center text-xs border-r border-white/[0.04] ${
+                            sortKey === 'artist'
+                              ? 'bg-om-accent/[0.06] text-om-accent-bright font-medium'
+                              : artist
+                              ? 'text-om-text-secondary'
+                              : 'text-om-text-faint'
+                          }`}
+                          title={artist || undefined}
+                        >
+                          <span className="truncate">{artist || '—'}</span>
                         </div>
 
                         {/* BPM */}
