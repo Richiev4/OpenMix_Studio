@@ -20,7 +20,8 @@ export function serializeProjectManifest(
   projectName: string,
   project: NleProjectState,
   tracks: TrackAsset[],
-  djFolderName?: string
+  djFolderName?: string,
+  djFolderNames?: string[]
 ): SavedProjectManifest {
   const { isPlaying: _discarded, ...serializableProject } = project;
 
@@ -39,11 +40,19 @@ export function serializeProjectManifest(
     orderIndex: idx,
   }));
 
+  const normalizedNames =
+    djFolderNames && djFolderNames.length > 0
+      ? djFolderNames
+      : djFolderName
+      ? [djFolderName]
+      : undefined;
+
   return {
     version: 1,
     projectName: projectName.trim() || 'Untitled Mix',
     savedAt: new Date().toISOString(),
-    djFolderName,
+    djFolderName: djFolderName ?? normalizedNames?.join(', '),
+    djFolderNames: normalizedNames,
     trackRefs,
     project: serializableProject,
   };

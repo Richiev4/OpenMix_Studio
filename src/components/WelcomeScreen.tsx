@@ -4,10 +4,12 @@ import {
   ArrowRight,
   CheckCircle2,
   FolderOpen,
+  FolderPlus,
   FolderSync,
   Loader2,
   RotateCcw,
 } from 'lucide-react';
+import type { LinkedDjFolder } from '../types/audio';
 
 export type WelcomeDjFolderStatus = 'checking' | 'ok' | 'needs-permission' | 'not-linked';
 
@@ -15,7 +17,7 @@ interface WelcomeScreenProps {
   pendingAutosaveName?: string | null;
   pendingAutosaveTrackCount?: number;
   djFolderStatus: WelcomeDjFolderStatus;
-  djFolderName?: string | null;
+  djFolders?: LinkedDjFolder[];
   djFolderFileCount?: number;
   onLinkDjFolder: () => void;
   onReconnectDjFolder?: () => void;
@@ -30,7 +32,7 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
   pendingAutosaveName,
   pendingAutosaveTrackCount = 0,
   djFolderStatus,
-  djFolderName,
+  djFolders = [],
   djFolderFileCount = 0,
   onLinkDjFolder,
   onReconnectDjFolder,
@@ -97,6 +99,10 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
     };
   }, []);
 
+  const folderNamesSummary = djFolders.map((f) => f.name).join(', ');
+  const pendingCount = djFolders.filter((f) => f.needsPermission).length;
+  const verifiedCount = djFolders.filter((f) => f.verified).length;
+
   return (
     <div
       role="dialog"
@@ -143,7 +149,7 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
 
       {/* Bottom Action Bar */}
       <div className="relative z-10 w-full px-6 pb-10 pt-2 flex flex-col items-center gap-4 om-welcome-actions">
-        {/* DJ Folder Link Status Check */}
+        {/* DJ Folders Link Status Check */}
         <div
           role="status"
           aria-live="polite"
@@ -158,32 +164,56 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
           {djFolderStatus === 'checking' && (
             <>
               <Loader2 className="w-3.5 h-3.5 animate-spin text-slate-400 shrink-0" />
-              <span>Checking DJ Folder...</span>
+              <span>Checking DJ Folders...</span>
             </>
           )}
 
           {djFolderStatus === 'ok' && (
             <>
               <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-              <span className="font-medium text-emerald-100">DJ Folder is OK</span>
-              {djFolderName && (
-                <span className="text-emerald-200/75 font-mono text-[11px] max-w-[260px] truncate">
-                  · {djFolderName}
+              <span className="font-medium text-emerald-100">
+                {djFolders.length === 1
+                  ? 'DJ Folder is OK'
+                  : `${djFolders.length} DJ Folders OK`}
+              </span>
+              {folderNamesSummary && (
+                <span
+                  title={folderNamesSummary}
+                  className="text-emerald-200/75 font-mono text-[11px] max-w-[280px] truncate"
+                >
+                  · {folderNamesSummary}
                   {djFolderFileCount > 0
                     ? ` (${djFolderFileCount} ${djFolderFileCount === 1 ? 'track' : 'tracks'})`
                     : ''}
                 </span>
               )}
+              <button
+                type="button"
+                onClick={onLinkDjFolder}
+                className="ml-1 px-2.5 py-1 rounded bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.12] text-emerald-100 text-[11px] font-medium inline-flex items-center gap-1 transition-colors cursor-pointer"
+              >
+                <FolderPlus className="w-3 h-3 shrink-0" />
+                <span>Add Folder</span>
+              </button>
             </>
           )}
 
           {djFolderStatus === 'needs-permission' && (
             <>
               <AlertCircle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-              <span className="font-medium text-amber-100">DJ Folder is not linked</span>
-              {djFolderName && (
-                <span className="text-amber-200/75 font-mono text-[11px] max-w-[220px] truncate">
-                  ({djFolderName} needs access)
+              <span className="font-medium text-amber-100">
+                {verifiedCount > 0
+                  ? `${verifiedCount} of ${djFolders.length} DJ Folders ready`
+                  : djFolders.length === 1
+                  ? 'DJ Folder needs access'
+                  : `${pendingCount} DJ Folders need access`}
+              </span>
+              {folderNamesSummary && (
+                <span
+                  title={folderNamesSummary}
+                  className="text-amber-200/75 font-mono text-[11px] max-w-[240px] truncate"
+                >
+                  ({folderNamesSummary})
                 </span>
               )}
               {onReconnectDjFolder && (
@@ -193,15 +223,16 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
                   className="ml-1 px-2.5 py-1 rounded bg-amber-400/20 hover:bg-amber-400/30 border border-amber-400/40 text-amber-100 text-[11px] font-medium inline-flex items-center gap-1 transition-colors cursor-pointer"
                 >
                   <FolderSync className="w-3 h-3 shrink-0" />
-                  <span>Reconnect</span>
+                  <span>{pendingCount > 1 ? 'Reconnect All' : 'Reconnect'}</span>
                 </button>
               )}
               <button
                 type="button"
                 onClick={onLinkDjFolder}
-                className="px-2.5 py-1 rounded bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.12] text-slate-200 text-[11px] font-medium transition-colors cursor-pointer"
+                className="px-2.5 py-1 rounded bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.12] text-slate-200 text-[11px] font-medium inline-flex items-center gap-1 transition-colors cursor-pointer"
               >
-                Change Folder
+                <FolderPlus className="w-3 h-3 shrink-0" />
+                <span>Add Folder</span>
               </button>
             </>
           )}
@@ -209,7 +240,7 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
           {djFolderStatus === 'not-linked' && (
             <>
               <AlertCircle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-              <span className="font-medium text-amber-100">DJ Folder is not linked</span>
+              <span className="font-medium text-amber-100">No DJ Folders linked</span>
               <button
                 type="button"
                 onClick={onLinkDjFolder}

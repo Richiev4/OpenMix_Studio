@@ -17,6 +17,7 @@ import {
   SlidersHorizontal,
   Square,
   Trash2,
+  Undo2,
 } from 'lucide-react';
 import {
   ALL_MUSICAL_KEYS,
@@ -87,6 +88,10 @@ interface TrackCrateProps {
   onToggleCollapse?: () => void;
   autoOrderByTimeline?: boolean;
   onToggleAutoOrderByTimeline?: () => void;
+  canUndoDelete?: boolean;
+  undoDeleteCount?: number;
+  lastDeletedTrackName?: string | null;
+  onUndoDelete?: () => void;
 }
 
 export const TrackCrate: React.FC<TrackCrateProps> = ({
@@ -115,6 +120,10 @@ export const TrackCrate: React.FC<TrackCrateProps> = ({
   onToggleCollapse,
   autoOrderByTimeline = true,
   onToggleAutoOrderByTimeline,
+  canUndoDelete = false,
+  undoDeleteCount = 0,
+  lastDeletedTrackName = null,
+  onUndoDelete,
 }) => {
   const [isDragOverDropzone, setIsDragOverDropzone] = useState(false);
   const [dragRowIndex, setDragRowIndex] = useState<number | null>(null);
@@ -341,8 +350,23 @@ export const TrackCrate: React.FC<TrackCrateProps> = ({
           </p>
         </div>
 
-        {/* Playlist auto-order, rescan, filter & collapse toggle */}
+        {/* Playlist undo, auto-order, rescan, filter & collapse toggle */}
         <div className="flex items-center gap-2 shrink-0">
+          {canUndoDelete && onUndoDelete && (
+            <button
+              type="button"
+              onClick={onUndoDelete}
+              title={
+                lastDeletedTrackName
+                  ? `Undo remove "${lastDeletedTrackName}" (Ctrl+Z)`
+                  : 'Undo last removed track (Ctrl+Z)'
+              }
+              className="px-2.5 py-1.5 rounded-md text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 border bg-om-accent/15 border-om-accent/40 text-om-accent-bright hover:bg-om-accent/25 cursor-pointer"
+            >
+              <Undo2 className="w-3.5 h-3.5 shrink-0" />
+              <span>Undo{undoDeleteCount > 1 ? ` (${undoDeleteCount})` : ''}</span>
+            </button>
+          )}
           {onToggleAutoOrderByTimeline && (
             <button
               type="button"
@@ -870,7 +894,7 @@ export const TrackCrate: React.FC<TrackCrateProps> = ({
                           <button
                             type="button"
                             onClick={() => onRemoveTrack(track.id)}
-                            title="Remove from Playlist"
+                            title="Remove from Playlist & Timeline"
                             className="p-1 text-om-text-subtle hover:text-om-danger opacity-70 group-hover:opacity-100 transition-opacity cursor-pointer"
                           >
                             <Trash2 className="w-3.5 h-3.5" />

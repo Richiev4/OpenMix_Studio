@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import {
   Activity,
+  AlertCircle,
   ArrowDown,
   ArrowUp,
   ArrowUpDown,
@@ -10,6 +11,7 @@ import {
   ChevronRight,
   Folder,
   FolderOpen,
+  FolderPlus,
   Pause,
   Plus,
   RefreshCw,
@@ -22,44 +24,47 @@ import {
   formatTimecode,
   scoreTrackCompatibility,
 } from '../audio/analysis';
-import { extractDroppedAudioFiles } from '../storage/djFolder';
+import {
+  type DroppedFolderGroup,
+  extractDroppedAudioFiles,
+  getFolderFileKey,
+} from '../storage/djFolder';
 import type {
   CompatibilityTier,
   DjFolderDiffSummary,
   FolderAudioFile,
+  LinkedDjFolder,
   TrackAsset,
   TrackCompatibility,
 } from '../types/audio';
 
 interface DjFolderPanelProps {
-  /** Display name of the currently linked DJ folder */
-  djFolderName: string | null;
-  /** Indexed audio files discovered inside the linked DJ folder */
+  /** All currently linked DJ folders (persisted handles and session-dropped folders) */
+  linkedFolders: LinkedDjFolder[];
+  /** Combined indexed audio files discovered across all linked DJ folders */
   djFolderFiles: FolderAudioFile[];
   /** Current tracks already loaded in the playlist (used to show added state & reference matching) */
   playlistTracks: TrackAsset[];
   /** Current project master BPM used as fallback reference when playlist is empty or selected */
   masterBpm: number;
-  /** Whether a persisted DirectoryHandle is available for one-click rescan */
-  canSyncDjFolder: boolean;
-  /** True when a persisted folder handle requires a user gesture to grant read permission */
-  folderNeedsPermission?: boolean;
-  /** Change summary detected when scanning the assigned folder against its previous snapshot */
+  /** Change summary detected when scanning assigned folders against their previous snapshots */
   folderDiffSummary?: DjFolderDiffSummary | null;
   /** Number of tracks currently decoding/analyzing for playlist import */
   importingCount: number;
-  /** Whether background pre-analysis is currently scanning the DJ folder */
+  /** Whether background pre-analysis is currently scanning DJ folder tracks */
   isAnalyzingFolder: boolean;
   /** Progress counter for the current background scan batch */
   folderAnalysisProgress: { done: number; total: number } | null;
-  /** Opens folder picker to link/change the DJ folder */
-  onLinkDjFolder: () => void;
-  /** Requests read permission on the persisted folder handle and scans it for changes */
-  onReconnectDjFolder?: () => void;
+  /** Opens folder picker to link/add another DJ folder */
+  onAddDjFolder: () => void;
+  /** Unlinks/removes a single DJ folder by id */
+  onRemoveDjFolder: (folderId: string) => void;
+  /** Requests read permission on one or all pending persisted folder handles and scans them */
+  onReconnectDjFolder?: (folderId?: string) => void;
   /** Dismisses the folder change summary banner */
   onDismissFolderDiff?: () => void;
-  /** Rescans the linked DirectoryHandle for newly added files */
-  onSyncDjFolder: () => void;
+  /** Rescans all linked DirectoryHandles for newly added/changed files */
+  onSyncDjFolders: () => void;
   /** Starts background BPM & Key pre-analysis across uncached DJ folder files */
   onStartFolderAnalysis: () => void;
   /** Forces fresh BPM, beat phase & Key re-analysis across all DJ folder files */
@@ -68,8 +73,8 @@ interface DjFolderPanelProps {
   onStopFolderAnalysis: () => void;
   /** Adds selected folder audio files into the right-hand playlist */
   onAddFilesToPlaylist: (files: FolderAudioFile[], folderName?: string | null) => void;
-  /** Indexes a folder dropped directly from the OS file manager */
-  onDropFolder: (files: FolderAudioFile[], folderName?: string | null) => void;
+  /** Indexes one or more folders dropped directly from the OS file manager */
+  onDropFolders: (folders: DroppedFolderGroup[]) => void;
   /** Dynamic width in pixels when expanded alongside the playlist */
   widthPx?: number;
   /** Whether the DJ Folder panel is currently collapsed */
@@ -97,9 +102,9 @@ function getParentFolderPath(relativePath: string): string {
   return relativePath.slice(0, lastSlash);
 }
 
-/** Formats a folder key into a human-readable label. */
-function formatFolderLabel(folderKey: string, rootName: string | null): string {
-  if (folderKey === ALL_FOLDERS_KEY) return 'All Tracks';
+/** Formats a subfolder key into a human-readable label. */
+function formatSubfolderLabel(folderKey: string, rootName: string | null): string {
+  if (folderKey === ALL_FOLDERS_KEY) return rootName ?? 'All Tracks';
   if (folderKey === ROOT_FOLDER_KEY) return rootName ? `${rootName} (Root)` : 'Root Folder';
   return folderKey;
 }
@@ -129,38 +134,75 @@ function getCompatibilityBadgeStyle(tier: CompatibilityTier): string {
 }
 
 export const DjFolderPanel: React.FC<DjFolderPanelProps> = ({
-  djFolderName,
+  linkedFolders,
   djFolderFiles,
   playlistTracks,
   masterBpm,
-  canSyncDjFolder,
-  folderNeedsPermission = false,
   folderDiffSummary = null,
   importingCount,
   isAnalyzingFolder,
   folderAnalysisProgress,
-  onLinkDjFolder,
+  onAddDjFolder,
+  onRemoveDjFolder,
   onReconnectDjFolder,
   onDismissFolderDiff,
-  onSyncDjFolder,
+  onSyncDjFolders,
   onStartFolderAnalysis,
   onRescanFolderAnalysis,
   onStopFolderAnalysis,
   onAddFilesToPlaylist,
-  onDropFolder,
+  onDropFolders,
   widthPx,
   isCollapsed = false,
   bothCollapsed = false,
   expandFullWidth = false,
   onToggleCollapse,
 }) => {
-  const [selectedFolder, setSelectedFolder] = useState<string>(ALL_FOLDERS_KEY);
+  const [selectedRootId, setSelectedRootId] = useState<string>(ALL_FOLDERS_KEY);
+  const [selectedSubfolder, setSelectedSubfolder] = useState<string>(ALL_FOLDERS_KEY);
   const [searchQuery, setSearchQuery] = useState('');
   const [sortKey, setSortKey] = useState<FolderSortKey>('trackNo');
   const [sortDirection, setSortDirection] = useState<SortDirection>('asc');
   const [compatibleOnly, setCompatibleOnly] = useState(false);
   const [referenceSelection, setReferenceSelection] = useState<string>(REF_LAST_PLAYLIST);
   const [isDragOver, setIsDragOver] = useState(false);
+
+  const hasLinkedFolders = linkedFolders.length > 0;
+  const canSyncAnyFolder = useMemo(
+    () => linkedFolders.some((f) => f.hasHandle),
+    [linkedFolders]
+  );
+  const pendingPermissionFolders = useMemo(
+    () => linkedFolders.filter((f) => f.needsPermission),
+    [linkedFolders]
+  );
+
+  // Keep selectedRootId valid when folders are added or removed
+  const activeRootId = useMemo(() => {
+    if (linkedFolders.length === 1) return linkedFolders[0].id;
+    if (selectedRootId !== ALL_FOLDERS_KEY && linkedFolders.some((f) => f.id === selectedRootId)) {
+      return selectedRootId;
+    }
+    return ALL_FOLDERS_KEY;
+  }, [linkedFolders, selectedRootId]);
+
+  const activeRootFolder = useMemo(
+    () => (activeRootId === ALL_FOLDERS_KEY ? null : linkedFolders.find((f) => f.id === activeRootId) ?? null),
+    [activeRootId, linkedFolders]
+  );
+
+  const headerTitle = useMemo(() => {
+    if (linkedFolders.length === 0) return 'DJ Folders';
+    if (linkedFolders.length === 1) return `DJ Folder · ${linkedFolders[0].name}`;
+    return `DJ Folders (${linkedFolders.length})`;
+  }, [linkedFolders]);
+
+  const activeScopeName = useMemo(() => {
+    if (activeRootFolder) return activeRootFolder.name;
+    if (linkedFolders.length === 1) return linkedFolders[0].name;
+    if (linkedFolders.length > 1) return `${linkedFolders.length} DJ Folders`;
+    return null;
+  }, [activeRootFolder, linkedFolders]);
 
   const handleSortHeaderClick = (column: Exclude<FolderSortKey, 'fit'>) => {
     if (sortKey === column) {
@@ -209,8 +251,8 @@ export const DjFolderPanel: React.FC<DjFolderPanelProps> = ({
 
   const findPlaylistMatch = (file: FolderAudioFile): TrackAsset | undefined => {
     return (
-      playlistMap.byRel.get(file.relativePath.toLowerCase()) ??
-      playlistMap.byNameSize.get(`${file.fileName.toLowerCase()}::${file.fileSize}`)
+      playlistMap.byNameSize.get(`${file.fileName.toLowerCase()}::${file.fileSize}`) ??
+      playlistMap.byRel.get(file.relativePath.toLowerCase())
     );
   };
 
@@ -237,7 +279,7 @@ export const DjFolderPanel: React.FC<DjFolderPanelProps> = ({
     };
   }, [masterBpm, playlistTracks, referenceSelection]);
 
-  // Count analyzed vs unanalyzed files across the linked DJ folder
+  // Count analyzed vs unanalyzed files across all linked DJ folders
   const analysisStats = useMemo(() => {
     let analyzed = 0;
     let pending = 0;
@@ -252,10 +294,19 @@ export const DjFolderPanel: React.FC<DjFolderPanelProps> = ({
     return { analyzed, pending, total: djFolderFiles.length };
   }, [djFolderFiles, playlistMap]);
 
-  // Group file counts by subfolder path so the user can browse folders cleanly
-  const folderEntries = useMemo(() => {
+  // Scope files to the selected root DJ folder (or all linked folders)
+  const rootScopedFiles = useMemo(() => {
+    if (activeRootId === ALL_FOLDERS_KEY) return djFolderFiles;
+    return djFolderFiles.filter((file) => file.folderId === activeRootId);
+  }, [djFolderFiles, activeRootId]);
+
+  // Group file counts by subfolder path when inspecting a single root folder
+  const subfolderEntries = useMemo(() => {
+    if (activeRootId === ALL_FOLDERS_KEY && linkedFolders.length > 1) {
+      return [];
+    }
     const counts = new Map<string, number>();
-    for (const file of djFolderFiles) {
+    for (const file of rootScopedFiles) {
       const folder = getParentFolderPath(file.relativePath);
       counts.set(folder, (counts.get(folder) ?? 0) + 1);
     }
@@ -267,21 +318,21 @@ export const DjFolderPanel: React.FC<DjFolderPanelProps> = ({
     });
 
     return [
-      { key: ALL_FOLDERS_KEY, label: 'All Tracks', count: djFolderFiles.length },
+      { key: ALL_FOLDERS_KEY, label: 'All Tracks', count: rootScopedFiles.length },
       ...sortedKeys.map((key) => ({
         key,
         label: key === ROOT_FOLDER_KEY ? 'Root' : key,
         count: counts.get(key) ?? 0,
       })),
     ];
-  }, [djFolderFiles]);
+  }, [activeRootId, linkedFolders.length, rootScopedFiles]);
 
-  // Keep selectedFolder valid when folder contents change
-  const activeFolderKey = folderEntries.some((f) => f.key === selectedFolder)
-    ? selectedFolder
+  // Keep selectedSubfolder valid when root folder or contents change
+  const activeSubfolderKey = subfolderEntries.some((f) => f.key === selectedSubfolder)
+    ? selectedSubfolder
     : ALL_FOLDERS_KEY;
 
-  const hasSubfolders = folderEntries.length > 2;
+  const hasSubfolders = subfolderEntries.length > 2;
 
   // Enrich visible files with stable track numbers, effective metadata & compatibility score
   const visibleRows = useMemo(() => {
@@ -301,14 +352,18 @@ export const DjFolderPanel: React.FC<DjFolderPanelProps> = ({
       compat: TrackCompatibility | null;
     }
 
-    const folderScopedFiles = djFolderFiles
+    const folderScopedFiles = rootScopedFiles
       .filter(
         (file) =>
-          activeFolderKey === ALL_FOLDERS_KEY ||
-          getParentFolderPath(file.relativePath) === activeFolderKey
+          activeSubfolderKey === ALL_FOLDERS_KEY ||
+          getParentFolderPath(file.relativePath) === activeSubfolderKey
       )
       .slice()
-      .sort((a, b) => a.relativePath.localeCompare(b.relativePath));
+      .sort((a, b) => {
+        const folderCmp = (a.folderName ?? '').localeCompare(b.folderName ?? '');
+        if (folderCmp !== 0) return folderCmp;
+        return a.relativePath.localeCompare(b.relativePath);
+      });
 
     const rows: EnrichedRow[] = [];
 
@@ -335,6 +390,7 @@ export const DjFolderPanel: React.FC<DjFolderPanelProps> = ({
         const matchesText =
           file.fileName.toLowerCase().includes(query) ||
           file.relativePath.toLowerCase().includes(query) ||
+          (file.folderName?.toLowerCase().includes(query) ?? false) ||
           (meta
             ? meta.musicalKey.toLowerCase().includes(query) ||
               meta.camelotCode.toLowerCase().includes(query) ||
@@ -416,8 +472,8 @@ export const DjFolderPanel: React.FC<DjFolderPanelProps> = ({
 
     return rows;
   }, [
-    djFolderFiles,
-    activeFolderKey,
+    rootScopedFiles,
+    activeSubfolderKey,
     searchQuery,
     playlistMap,
     activeReference,
@@ -437,16 +493,16 @@ export const DjFolderPanel: React.FC<DjFolderPanelProps> = ({
     e.preventDefault();
     e.stopPropagation();
     setIsDragOver(false);
-    const { folderName, files } = await extractDroppedAudioFiles(e.dataTransfer);
-    if (files.length > 0) {
-      onDropFolder(files, folderName ?? 'Dropped Folder');
+    const { droppedFolders } = await extractDroppedAudioFiles(e.dataTransfer);
+    if (droppedFolders.length > 0) {
+      onDropFolders(droppedFolders);
     }
   };
 
   if (isCollapsed && bothCollapsed) {
     return (
       <section
-        aria-label="DJ Folder List (Collapsed)"
+        aria-label="DJ Folders List (Collapsed)"
         onDragOver={(e) => {
           if (e.dataTransfer.types.includes('Files')) {
             e.preventDefault();
@@ -462,16 +518,16 @@ export const DjFolderPanel: React.FC<DjFolderPanelProps> = ({
         <button
           type="button"
           onClick={onToggleCollapse}
-          title="Expand DJ Folder"
+          title="Expand DJ Folders"
           className="min-w-0 flex-1 flex items-center gap-2 text-left cursor-pointer group"
         >
           <FolderOpen
             className={`w-3.5 h-3.5 shrink-0 ${
-              djFolderName ? 'text-om-accent' : 'text-om-text-faint'
+              hasLinkedFolders ? 'text-om-accent' : 'text-om-text-faint'
             }`}
           />
           <span className="font-display text-xs font-semibold text-om-text group-hover:text-om-accent transition-colors truncate">
-            {djFolderName ? `DJ Folder · ${djFolderName}` : 'DJ Folder'}
+            {headerTitle}
           </span>
           {djFolderFiles.length > 0 && (
             <span className="text-[10px] font-mono tabular-nums text-om-text-faint shrink-0">
@@ -483,8 +539,8 @@ export const DjFolderPanel: React.FC<DjFolderPanelProps> = ({
           <button
             type="button"
             onClick={onToggleCollapse}
-            title="Expand DJ Folder"
-            aria-label="Expand DJ Folder"
+            title="Expand DJ Folders"
+            aria-label="Expand DJ Folders"
             className="p-1 rounded bg-om-control hover:bg-om-control-hover text-om-text-muted hover:text-om-text border border-white/[0.08] transition-colors shrink-0 cursor-pointer"
           >
             <ChevronDown className="w-3.5 h-3.5" />
@@ -497,7 +553,7 @@ export const DjFolderPanel: React.FC<DjFolderPanelProps> = ({
   if (isCollapsed) {
     return (
       <section
-        aria-label="DJ Folder List (Collapsed)"
+        aria-label="DJ Folders List (Collapsed)"
         onDragOver={(e) => {
           if (e.dataTransfer.types.includes('Files')) {
             e.preventDefault();
@@ -513,8 +569,8 @@ export const DjFolderPanel: React.FC<DjFolderPanelProps> = ({
         <button
           type="button"
           onClick={onToggleCollapse}
-          title="Expand DJ Folder"
-          aria-label="Expand DJ Folder"
+          title="Expand DJ Folders"
+          aria-label="Expand DJ Folders"
           className="p-1 rounded bg-om-control hover:bg-om-control-hover text-om-text-muted hover:text-om-text border border-white/[0.08] transition-colors cursor-pointer"
         >
           <ChevronRight className="w-3.5 h-3.5" />
@@ -522,19 +578,19 @@ export const DjFolderPanel: React.FC<DjFolderPanelProps> = ({
         <button
           type="button"
           onClick={onToggleCollapse}
-          title="Expand DJ Folder"
+          title="Expand DJ Folders"
           className="flex-1 w-full flex flex-col items-center justify-start gap-2 pt-1 cursor-pointer group overflow-hidden"
         >
           <FolderOpen
             className={`w-3.5 h-3.5 shrink-0 ${
-              djFolderName ? 'text-om-accent' : 'text-om-text-faint'
+              hasLinkedFolders ? 'text-om-accent' : 'text-om-text-faint'
             }`}
           />
           <span
             style={{ writingMode: 'vertical-rl' }}
             className="rotate-180 text-[11px] font-display font-semibold tracking-wide text-om-text-muted group-hover:text-om-text transition-colors whitespace-nowrap"
           >
-            DJ Folder{djFolderFiles.length > 0 ? ` (${djFolderFiles.length})` : ''}
+            DJ Folders{djFolderFiles.length > 0 ? ` (${djFolderFiles.length})` : ''}
           </span>
         </button>
       </section>
@@ -554,7 +610,7 @@ export const DjFolderPanel: React.FC<DjFolderPanelProps> = ({
 
   return (
     <section
-      aria-label="DJ Folder List"
+      aria-label="DJ Folders List"
       onDragOver={(e) => {
         if (e.dataTransfer.types.includes('Files')) {
           e.preventDefault();
@@ -578,22 +634,34 @@ export const DjFolderPanel: React.FC<DjFolderPanelProps> = ({
         isDragOver ? 'bg-om-elevated ring-1 ring-inset ring-om-accent/60' : ''
       }`}
     >
-      {/* DJ Folder Header */}
+      {/* DJ Folders Header */}
       <div className="px-4 py-2.5 border-b border-white/[0.08] flex items-center justify-between gap-2 shrink-0">
         <div className="min-w-0 flex items-center gap-2">
           <FolderOpen
             className={`w-4 h-4 shrink-0 ${
-              djFolderName ? 'text-om-accent' : 'text-om-text-faint'
+              hasLinkedFolders ? 'text-om-accent' : 'text-om-text-faint'
             }`}
           />
           <div className="min-w-0">
-            <h2 className="font-display text-sm font-semibold text-om-text tracking-tight truncate">
-              {djFolderName ? `DJ Folder · ${djFolderName}` : 'DJ Folder'}
+            <h2
+              className="font-display text-sm font-semibold text-om-text tracking-tight truncate"
+              title={linkedFolders.map((f) => f.name).join(', ') || undefined}
+            >
+              {headerTitle}
             </h2>
             <p className="text-[11px] text-om-text-faint font-mono tabular-nums truncate">
               {djFolderFiles.length > 0
                 ? `${analysisStats.analyzed}/${analysisStats.total} BPM/Key scanned`
-                : 'No folder linked'}
+                : pendingPermissionFolders.length > 0
+                ? `${pendingPermissionFolders.length} ${
+                    pendingPermissionFolders.length === 1 ? 'folder needs' : 'folders need'
+                  } access`
+                : hasLinkedFolders
+                ? '0 audio files found'
+                : 'No folders linked'}
+              {pendingPermissionFolders.length > 0 && djFolderFiles.length > 0
+                ? ` · ${pendingPermissionFolders.length} needs access`
+                : ''}
               {importingCount > 0 ? ` · Importing ${importingCount}...` : ''}
             </p>
           </div>
@@ -644,32 +712,41 @@ export const DjFolderPanel: React.FC<DjFolderPanelProps> = ({
                 )}
               </button>
             )}
-          {canSyncDjFolder && djFolderFiles.length > 0 && (
+          {canSyncAnyFolder && hasLinkedFolders && (
             <button
               type="button"
-              onClick={onSyncDjFolder}
-              title="Rescan linked DJ Folder for changes"
-              className="p-1.5 rounded-md bg-om-control hover:bg-om-control-hover text-om-text-muted hover:text-om-text border border-white/[0.08] transition-colors cursor-pointer"
+              onClick={onSyncDjFolders}
+              title={
+                pendingPermissionFolders.length > 0
+                  ? 'Reconnect & rescan all linked DJ Folders'
+                  : 'Rescan all linked DJ Folders for changes'
+              }
+              className={`p-1.5 rounded-md border transition-colors cursor-pointer ${
+                pendingPermissionFolders.length > 0
+                  ? 'bg-om-accent/15 hover:bg-om-accent/25 text-om-accent-bright border-om-accent/40'
+                  : 'bg-om-control hover:bg-om-control-hover text-om-text-muted hover:text-om-text border-white/[0.08]'
+              }`}
             >
               <RefreshCw className="w-3.5 h-3.5" />
             </button>
           )}
-          {djFolderFiles.length > 0 && (
+          {hasLinkedFolders && (
             <button
               type="button"
-              onClick={onLinkDjFolder}
-              title={`Change linked DJ Folder. Your browser may say "Upload" on the next screen. Please be assured that this only "Uploads/Indexes" data to this app's local database — everything stays local.`}
-              className="px-3 py-1.5 rounded-md bg-om-control hover:bg-om-control-hover border border-white/[0.08] text-om-text text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              onClick={onAddDjFolder}
+              title={`Add another DJ Folder. Your browser may say "Upload" on the next screen. Please be assured that this only "Uploads/Indexes" data to this app's local database — everything stays local.`}
+              className="px-2.5 py-1.5 rounded-md bg-om-control hover:bg-om-control-hover border border-white/[0.08] text-om-text text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
-              Change
+              <FolderPlus className="w-3.5 h-3.5 text-om-accent" />
+              <span>Add Folder</span>
             </button>
           )}
           {onToggleCollapse && (
             <button
               type="button"
               onClick={onToggleCollapse}
-              title="Collapse DJ Folder"
-              aria-label="Collapse DJ Folder"
+              title="Collapse DJ Folders"
+              aria-label="Collapse DJ Folders"
               className="p-1.5 rounded-md bg-om-control hover:bg-om-control-hover text-om-text-muted hover:text-om-text border border-white/[0.08] transition-colors cursor-pointer"
             >
               <ChevronLeft className="w-3.5 h-3.5" />
@@ -677,6 +754,89 @@ export const DjFolderPanel: React.FC<DjFolderPanelProps> = ({
           )}
         </div>
       </div>
+
+      {/* Linked Folders Strip (manage, filter, reconnect, or remove individual folders) */}
+      {hasLinkedFolders && (
+        <div className="px-3 py-1.5 border-b border-white/[0.06] bg-om-well/70 flex items-center gap-1.5 overflow-x-auto shrink-0">
+          {linkedFolders.length > 1 && (
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedRootId(ALL_FOLDERS_KEY);
+                setSelectedSubfolder(ALL_FOLDERS_KEY);
+              }}
+              className={`px-2 py-1 rounded text-[11px] font-medium inline-flex items-center gap-1.5 border transition-colors shrink-0 cursor-pointer ${
+                activeRootId === ALL_FOLDERS_KEY
+                  ? 'bg-om-accent/15 border-om-accent/45 text-om-accent-bright'
+                  : 'bg-om-control border-white/[0.08] text-om-text-secondary hover:bg-om-control-hover hover:text-om-text'
+              }`}
+            >
+              <span>All Folders</span>
+              <span className="text-[10px] font-mono tabular-nums opacity-75">
+                {djFolderFiles.length}
+              </span>
+            </button>
+          )}
+
+          {linkedFolders.map((folder) => {
+            const isSelected = linkedFolders.length > 1 && activeRootId === folder.id;
+            return (
+              <div
+                key={folder.id}
+                className={`inline-flex items-center rounded border text-[11px] shrink-0 max-w-[200px] transition-colors ${
+                  folder.needsPermission
+                    ? 'bg-amber-500/10 border-amber-400/35 text-amber-200'
+                    : isSelected
+                    ? 'bg-om-accent/15 border-om-accent/45 text-om-accent-bright'
+                    : 'bg-om-control border-white/[0.08] text-om-text-secondary hover:border-white/[0.16]'
+                }`}
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (folder.needsPermission && onReconnectDjFolder) {
+                      onReconnectDjFolder(folder.id);
+                      return;
+                    }
+                    if (linkedFolders.length > 1) {
+                      setSelectedRootId(folder.id);
+                      setSelectedSubfolder(ALL_FOLDERS_KEY);
+                    }
+                  }}
+                  title={
+                    folder.needsPermission
+                      ? `Click to reconnect "${folder.name}" and grant read access`
+                      : `${folder.name} (${folder.fileCount} ${folder.fileCount === 1 ? 'track' : 'tracks'})`
+                  }
+                  className="pl-2 pr-1.5 py-1 inline-flex items-center gap-1.5 min-w-0 cursor-pointer"
+                >
+                  {folder.needsPermission ? (
+                    <AlertCircle className="w-3 h-3 text-amber-400 shrink-0" />
+                  ) : (
+                    <Folder className="w-3 h-3 shrink-0 opacity-80" />
+                  )}
+                  <span className="truncate font-medium">{folder.name}</span>
+                  <span className="text-[10px] font-mono tabular-nums opacity-75 shrink-0">
+                    {folder.needsPermission ? 'Reconnect' : folder.fileCount}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onRemoveDjFolder(folder.id);
+                  }}
+                  title={`Remove "${folder.name}" from DJ Folders`}
+                  aria-label={`Remove ${folder.name}`}
+                  className="px-1 py-1 text-current opacity-60 hover:opacity-100 hover:bg-white/10 rounded-r transition-colors shrink-0 cursor-pointer"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      )}
 
       {/* Filter, Match Reference, Sort & Bulk Add Toolbar */}
       {djFolderFiles.length > 0 && (
@@ -688,17 +848,20 @@ export const DjFolderPanel: React.FC<DjFolderPanelProps> = ({
                 type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search title, BPM, key (e.g. 8A, Am)..."
+                placeholder="Search title, folder, BPM, key (e.g. 8A, Am)..."
                 className="w-full bg-om-base border border-white/[0.08] rounded pl-8 pr-2.5 py-1 text-xs text-om-text placeholder-om-text-icon focus:outline-none focus:border-om-accent/60"
               />
             </div>
             <button
               type="button"
               disabled={pendingInView.length === 0}
-              onClick={() => onAddFilesToPlaylist(pendingInView, djFolderName)}
+              onClick={() => onAddFilesToPlaylist(pendingInView, activeScopeName)}
               title={
                 pendingInView.length > 0
-                  ? `Add ${pendingInView.length} tracks from "${formatFolderLabel(activeFolderKey, djFolderName)}" to playlist`
+                  ? `Add ${pendingInView.length} tracks from "${formatSubfolderLabel(
+                      activeSubfolderKey,
+                      activeScopeName
+                    )}" to playlist`
                   : 'All tracks in this view are already in the playlist'
               }
               className="px-2.5 py-1 rounded bg-om-control-alt hover:bg-om-accent text-om-text hover:text-om-accent-ink disabled:opacity-40 disabled:hover:bg-om-control-alt disabled:hover:text-om-text text-[11px] font-medium inline-flex items-center gap-1 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
@@ -790,8 +953,8 @@ export const DjFolderPanel: React.FC<DjFolderPanelProps> = ({
         >
           <span className="truncate font-mono">
             {folderDiffParts.length > 0
-              ? `Folder updated: ${folderDiffParts.join(' · ')}`
-              : 'Folder scanned: up to date'}
+              ? `Folders updated: ${folderDiffParts.join(' · ')}`
+              : 'Folders scanned: up to date'}
           </span>
           {onDismissFolderDiff && (
             <button
@@ -811,49 +974,52 @@ export const DjFolderPanel: React.FC<DjFolderPanelProps> = ({
         <div className="flex-1 min-h-0 flex flex-col items-center p-3 text-center overflow-y-auto">
           <div
             onClick={
-              folderNeedsPermission && onReconnectDjFolder
-                ? onReconnectDjFolder
-                : onLinkDjFolder
+              pendingPermissionFolders.length > 0 && onReconnectDjFolder
+                ? () => onReconnectDjFolder()
+                : onAddDjFolder
             }
             className="w-full my-auto rounded-lg border border-dashed border-white/[0.16] hover:border-om-accent/60 bg-om-well px-3.5 py-3 flex flex-col items-center justify-center gap-2 cursor-pointer transition-colors"
           >
             <div className="w-8 h-8 rounded-md bg-om-card border border-white/[0.08] flex items-center justify-center text-om-accent shrink-0">
               <FolderOpen className="w-4 h-4" />
             </div>
-            {/* Expand text container width to reduce line wrapping inside the panel */}
             <div className="w-full max-w-[520px] space-y-1">
               <p className="text-xs font-medium text-om-text">
-                {folderNeedsPermission && djFolderName
-                  ? `Scan "${djFolderName}" for changes`
-                  : djFolderName
-                  ? `Reconnect "${djFolderName}" or drop folder here`
-                  : 'Link or drop your DJ Folder here'}
+                {pendingPermissionFolders.length > 0
+                  ? pendingPermissionFolders.length === 1
+                    ? `Scan "${pendingPermissionFolders[0].name}" for changes`
+                    : `Scan ${pendingPermissionFolders.length} linked DJ Folders for changes`
+                  : hasLinkedFolders
+                  ? 'Add another DJ Folder or drop folders here'
+                  : 'Link or drop one or more DJ Folders here'}
               </p>
               <p className="text-[11px] text-om-text-subtle leading-snug">
-                {folderNeedsPermission && djFolderName
-                  ? 'Grant read access to rescan your assigned folder on startup and update track info.'
-                  : 'Pre-scan BPM & Key across local crates to find harmonic matches. Files stay 100% local in your browser and are never sent anywhere.'}
+                {pendingPermissionFolders.length > 0
+                  ? 'Grant read access to rescan your linked folders on startup and update track info.'
+                  : 'Add multiple local music folders to pre-scan BPM & Key and find harmonic matches across all crates. Files stay 100% local in your browser.'}
               </p>
             </div>
             <div className="flex items-center gap-2">
               <span className="px-3 py-1 rounded bg-om-accent text-om-accent-ink text-xs font-semibold">
-                {folderNeedsPermission && djFolderName
-                  ? 'Reconnect & Scan'
-                  : djFolderName
-                  ? 'Select Folder'
+                {pendingPermissionFolders.length > 0
+                  ? pendingPermissionFolders.length === 1
+                    ? 'Reconnect & Scan'
+                    : `Reconnect All (${pendingPermissionFolders.length})`
+                  : hasLinkedFolders
+                  ? 'Add Folder'
                   : 'Link DJ Folder'}
               </span>
-              {folderNeedsPermission && djFolderName && (
+              {pendingPermissionFolders.length > 0 && (
                 <button
                   type="button"
                   onClick={(e) => {
                     e.stopPropagation();
-                    onLinkDjFolder();
+                    onAddDjFolder();
                   }}
-                  title={`Select a different DJ Folder. Your browser may say "Upload" on the next screen. Please be assured that this only "Uploads/Indexes" data to this app's local database — everything stays local.`}
+                  title={`Add another DJ Folder. Your browser may say "Upload" on the next screen. Please be assured that this only "Uploads/Indexes" data to this app's local database — everything stays local.`}
                   className="px-2.5 py-1 rounded bg-om-control hover:bg-om-control-hover border border-white/[0.08] text-om-text-secondary text-xs font-medium cursor-pointer"
                 >
-                  Change Folder
+                  Add Folder
                 </button>
               )}
             </div>
@@ -871,16 +1037,16 @@ export const DjFolderPanel: React.FC<DjFolderPanelProps> = ({
         </div>
       ) : (
         <div className="flex-1 min-h-0 flex overflow-hidden">
-          {/* Subfolder List (shown when nested folders exist) */}
+          {/* Subfolder List (shown when inspecting a single root folder with nested subfolders) */}
           {hasSubfolders && (
             <div className="w-[136px] lg:w-[152px] shrink-0 border-r border-white/[0.06] bg-om-sub overflow-y-auto divide-y divide-white/[0.04]">
-              {folderEntries.map((entry) => {
-                const isSelected = activeFolderKey === entry.key;
+              {subfolderEntries.map((entry) => {
+                const isSelected = activeSubfolderKey === entry.key;
                 return (
                   <button
                     key={entry.key}
                     type="button"
-                    onClick={() => setSelectedFolder(entry.key)}
+                    onClick={() => setSelectedSubfolder(entry.key)}
                     title={entry.label}
                     className={`w-full px-2.5 py-2 text-left flex items-center justify-between gap-1.5 transition-colors cursor-pointer ${
                       isSelected
@@ -901,7 +1067,7 @@ export const DjFolderPanel: React.FC<DjFolderPanelProps> = ({
             </div>
           )}
 
-          {/* Audio Files Table inside Selected DJ Folder */}
+          {/* Audio Files Table inside Selected DJ Folder(s) */}
           <div className="flex-1 min-w-0 overflow-auto">
             <div className="min-w-[390px]">
               {/* Sticky Highlighted Sortable Column Headers */}
@@ -1023,22 +1189,36 @@ export const DjFolderPanel: React.FC<DjFolderPanelProps> = ({
                 <div className="h-36 flex items-center justify-center p-4 text-center text-xs text-om-text-faint">
                   {compatibleOnly
                     ? 'No scanned tracks in this folder match the current reference key/BPM.'
-                    : `No audio files match "${searchQuery}".`}
+                    : searchQuery.trim()
+                    ? `No audio files match "${searchQuery}".`
+                    : 'No audio files in this folder.'}
                 </div>
               ) : (
                 <div className="divide-y divide-white/[0.05]">
                   {visibleRows.map(({ trackNo, displayName, file, inPlaylist, meta, compat }) => {
                     const parentDir = getParentFolderPath(file.relativePath);
+                    const fileKey = getFolderFileKey(file);
                     const relLower = file.relativePath.toLowerCase();
-                    const isAdded = addedPathSet.has(relLower);
-                    const isModified = modifiedPathSet.has(relLower);
+                    const isAdded = addedPathSet.has(fileKey) || addedPathSet.has(relLower);
+                    const isModified = modifiedPathSet.has(fileKey) || modifiedPathSet.has(relLower);
+                    const showFolderLocation =
+                      (activeRootId === ALL_FOLDERS_KEY && linkedFolders.length > 1) ||
+                      (activeSubfolderKey === ALL_FOLDERS_KEY && parentDir !== ROOT_FOLDER_KEY);
+                    const locationLabel =
+                      activeRootId === ALL_FOLDERS_KEY && linkedFolders.length > 1
+                        ? parentDir !== ROOT_FOLDER_KEY
+                          ? `${file.folderName ?? 'Folder'} / ${parentDir}`
+                          : file.folderName ?? ''
+                        : parentDir !== ROOT_FOLDER_KEY
+                        ? parentDir
+                        : '';
 
                     return (
                       <div
-                        key={file.relativePath}
+                        key={fileKey}
                         onDoubleClick={() => {
                           if (!inPlaylist) {
-                            onAddFilesToPlaylist([file], djFolderName);
+                            onAddFilesToPlaylist([file], file.folderName ?? activeScopeName);
                           }
                         }}
                         className="group grid grid-cols-[44px_minmax(130px,1fr)_56px_74px_54px_56px] items-stretch hover:bg-om-hover transition-colors"
@@ -1063,7 +1243,11 @@ export const DjFolderPanel: React.FC<DjFolderPanelProps> = ({
                           <div className="flex items-center gap-1.5 min-w-0">
                             <p
                               className="text-xs font-medium text-om-text truncate"
-                              title={file.relativePath}
+                              title={
+                                file.folderName
+                                  ? `${file.folderName}/${file.relativePath}`
+                                  : file.relativePath
+                              }
                             >
                               {displayName}
                             </p>
@@ -1094,18 +1278,16 @@ export const DjFolderPanel: React.FC<DjFolderPanelProps> = ({
                           </div>
                           {(file.analysisError ||
                             (!meta && file.fileSize > 0) ||
-                            (activeFolderKey === ALL_FOLDERS_KEY &&
-                              parentDir !== ROOT_FOLDER_KEY)) && (
+                            (showFolderLocation && locationLabel)) && (
                             <div className="flex items-center gap-1.5 text-[10px] font-mono text-om-text-faint truncate mt-0.5">
                               {file.analysisError ? (
                                 <span className="text-om-danger-bright/80">Could not decode</span>
                               ) : !meta ? (
                                 <span>{formatFileSize(file.fileSize)}</span>
                               ) : null}
-                              {activeFolderKey === ALL_FOLDERS_KEY &&
-                                parentDir !== ROOT_FOLDER_KEY && (
-                                  <span className="truncate">{parentDir}</span>
-                                )}
+                              {showFolderLocation && locationLabel && (
+                                <span className="truncate">{locationLabel}</span>
+                              )}
                             </div>
                           )}
                         </div>
@@ -1149,7 +1331,9 @@ export const DjFolderPanel: React.FC<DjFolderPanelProps> = ({
                           <button
                             type="button"
                             disabled={inPlaylist}
-                            onClick={() => onAddFilesToPlaylist([file], djFolderName)}
+                            onClick={() =>
+                              onAddFilesToPlaylist([file], file.folderName ?? activeScopeName)
+                            }
                             title={
                               inPlaylist
                                 ? 'Already in current playlist'
@@ -1183,4 +1367,3 @@ export const DjFolderPanel: React.FC<DjFolderPanelProps> = ({
     </section>
   );
 };
-

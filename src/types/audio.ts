@@ -252,6 +252,7 @@ export interface SavedProjectManifest {
   projectName: string;
   savedAt: string;
   djFolderName?: string;
+  djFolderNames?: string[];
   trackRefs: SerializedTrackRef[];
   project: Omit<NleProjectState, 'isPlaying'>;
 }
@@ -278,6 +279,19 @@ export interface TrackCompatibility {
   isHalfOrDoubleTime: boolean;
 }
 
+/** Summary of a single linked DJ Folder displayed in the library and welcome UI */
+export interface LinkedDjFolder {
+  id: string;
+  name: string;
+  fileCount: number;
+  /** True when backed by a persisted DirectoryHandle that can be rescanned */
+  hasHandle: boolean;
+  /** True when read permission must be re-granted for this session */
+  needsPermission: boolean;
+  /** True once successfully scanned in the current session */
+  verified: boolean;
+}
+
 /** Audio file discovered inside a linked DJ Folder */
 export interface FolderAudioFile {
   /** Browser File object (omitted in Electron desktop mode where files stream directly from localFilePath) */
@@ -288,6 +302,10 @@ export interface FolderAudioFile {
   mediaUrl?: string;
   fileName: string;
   relativePath: string;
+  /** Stable identifier of the linked root DJ Folder this file belongs to */
+  folderId?: string;
+  /** Display name of the linked root DJ Folder this file belongs to */
+  folderName?: string;
   fileSize: number;
   lastModified: number;
   /** Pre-analyzed BPM/Key/duration metadata (cached in IndexedDB / Desktop disk cache) */

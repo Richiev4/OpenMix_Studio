@@ -18,7 +18,10 @@ const STORE_HANDLES = 'handles';
 const STORE_PROJECTS = 'projects';
 const STORE_ANALYSIS_CACHE = 'trackAnalysisCache';
 const DJ_FOLDER_KEY = 'dj-folder-handle';
+const DJ_FOLDERS_KEY = 'dj-folder-handles-v2';
 const DJ_FOLDER_SNAPSHOT_KEY = 'dj-folder-snapshot';
+const DJ_FOLDER_SNAPSHOTS_KEY = 'dj-folder-snapshots-v2';
+const LEGACY_DJ_FOLDER_ID = 'legacy-dj-folder';
 
 export type FolderPermissionState = 'granted' | 'prompt' | 'denied';
 
@@ -26,6 +29,46 @@ export type FolderPermissionState = 'granted' | 'prompt' | 'denied';
 export interface DirectoryHandleLike extends FileSystemDirectoryHandle {
   queryPermission?: (desc?: { mode?: 'read' | 'readwrite' }) => Promise<FolderPermissionState>;
   requestPermission?: (desc?: { mode?: 'read' | 'readwrite' }) => Promise<FolderPermissionState>;
+}
+
+/** Persisted entry stored in IndexedDB for each linked DJ Folder handle. */
+export interface PersistedDjFolderHandle {
+  id: string;
+  name: string;
+  handle: DirectoryHandleLike;
+  addedAt: number;
+}
+
+/** Generates a unique identifier for a newly linked DJ Folder. */
+export function createDjFolderId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `djf-${crypto.randomUUID()}`;
+  }
+  return `djf-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
+}
+
+/** Returns a stable, folder-scoped key for a FolderAudioFile so files across folders never collide. */
+export function getFolderFileKey(
+  file: Pick<FolderAudioFile, 'folderId' | 'relativePath'>
+): string {
+  return file.folderId
+    ? `${file.folderId}::${file.relativePath.toLowerCase()}`
+    : file.relativePath.toLowerCase();
+}
+
+/** Checks whether two DirectoryHandles point to the same directory on disk. */
+export async function isSameDirectoryHandle(
+  a: DirectoryHandleLike,
+  b: DirectoryHandleLike
+): Promise<boolean> {
+  try {
+    if (typeof a.isSameEntry === 'function') {
+      return await a.isSameEntry(b);
+    }
+  } catch {
+    // Fall through if handle comparison fails
+  }
+  return false;
 }
 
 /** Error thrown when showDirectoryPicker is unavailable or blocked (e.g. iframe / Safari). */
@@ -149,14 +192,19 @@ export async function hydrateFolderFilesWithCache(
   });
 }
 
-export async function saveDjFolderHandle(handle: DirectoryHandleLike): Promise<void> {
+/** Saves the full ordered list of persisted DJ folder handles to IndexedDB. */
+export async function saveDjFolderHandles(entries: PersistedDjFolderHandle[]): Promise<void> {
   try {
     const db = await openStudioDb();
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(STORE_HANDLES, 'readwrite');
-      tx.objectStore(STORE_HANDLES).put(handle, DJ_FOLDER_KEY);
+      const store = tx.objectStore(STORE_HANDLES);
+      store.put(entries, DJ_FOLDERS_KEY);
+      if (entries.length === 0) {
+        store.delete(DJ_FOLDER_KEY);
+      }
       tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error ?? new Error('Could not save folder handle.'));
+      tx.onerror = () => reject(tx.error ?? new Error('Could not save folder handles.'));
     });
     db.close();
   } catch {
@@ -164,39 +212,99 @@ export async function saveDjFolderHandle(handle: DirectoryHandleLike): Promise<v
   }
 }
 
-export async function loadDjFolderHandle(): Promise<DirectoryHandleLike | null> {
+/**
+ * Loads all persisted DJ folder handles from IndexedDB, automatically migrating
+ * any legacy single-folder handle and snapshot into the multi-folder store.
+ */
+export async function loadDjFolderHandles(): Promise<PersistedDjFolderHandle[]> {
   try {
     const db = await openStudioDb();
-    const handle = await new Promise<DirectoryHandleLike | null>((resolve, reject) => {
+    const { multi, legacy, legacySnapshot, existingSnapshots } = await new Promise<{
+      multi: PersistedDjFolderHandle[] | undefined;
+      legacy: DirectoryHandleLike | undefined;
+      legacySnapshot: DjFolderSnapshot | undefined;
+      existingSnapshots: Record<string, DjFolderSnapshot> | undefined;
+    }>((resolve, reject) => {
       const tx = db.transaction(STORE_HANDLES, 'readonly');
-      const req = tx.objectStore(STORE_HANDLES).get(DJ_FOLDER_KEY);
-      req.onsuccess = () => resolve((req.result as DirectoryHandleLike | undefined) ?? null);
-      req.onerror = () => reject(req.error);
+      const store = tx.objectStore(STORE_HANDLES);
+      const rMulti = store.get(DJ_FOLDERS_KEY);
+      const rLegacy = store.get(DJ_FOLDER_KEY);
+      const rLegacySnap = store.get(DJ_FOLDER_SNAPSHOT_KEY);
+      const rMultiSnaps = store.get(DJ_FOLDER_SNAPSHOTS_KEY);
+      tx.oncomplete = () =>
+        resolve({
+          multi: rMulti.result as PersistedDjFolderHandle[] | undefined,
+          legacy: rLegacy.result as DirectoryHandleLike | undefined,
+          legacySnapshot: rLegacySnap.result as DjFolderSnapshot | undefined,
+          existingSnapshots: rMultiSnaps.result as Record<string, DjFolderSnapshot> | undefined,
+        });
+      tx.onerror = () => reject(tx.error);
     });
+
+    if (Array.isArray(multi)) {
+      db.close();
+      return multi.filter((e) => Boolean(e && e.id && e.handle));
+    }
+
+    if (legacy) {
+      const migrated: PersistedDjFolderHandle[] = [
+        {
+          id: LEGACY_DJ_FOLDER_ID,
+          name: legacy.name,
+          handle: legacy,
+          addedAt: Date.now(),
+        },
+      ];
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(STORE_HANDLES, 'readwrite');
+        const store = tx.objectStore(STORE_HANDLES);
+        store.put(migrated, DJ_FOLDERS_KEY);
+        if (legacySnapshot) {
+          const nextSnaps: Record<string, DjFolderSnapshot> = {
+            ...(existingSnapshots ?? {}),
+            [LEGACY_DJ_FOLDER_ID]: legacySnapshot,
+          };
+          store.put(nextSnaps, DJ_FOLDER_SNAPSHOTS_KEY);
+        }
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+      db.close();
+      return migrated;
+    }
+
     db.close();
-    return handle;
+    return [];
   } catch {
-    return null;
+    return [];
   }
+}
+
+export async function saveDjFolderHandle(handle: DirectoryHandleLike): Promise<void> {
+  const existing = await loadDjFolderHandles();
+  for (const entry of existing) {
+    if (await isSameDirectoryHandle(entry.handle, handle)) {
+      return;
+    }
+  }
+  await saveDjFolderHandles([
+    ...existing,
+    { id: createDjFolderId(), name: handle.name, handle, addedAt: Date.now() },
+  ]);
+}
+
+export async function loadDjFolderHandle(): Promise<DirectoryHandleLike | null> {
+  const entries = await loadDjFolderHandles();
+  return entries[0]?.handle ?? null;
 }
 
 export async function clearDjFolderHandle(): Promise<void> {
-  try {
-    const db = await openStudioDb();
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STORE_HANDLES, 'readwrite');
-      tx.objectStore(STORE_HANDLES).delete(DJ_FOLDER_KEY);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-    });
-    db.close();
-  } catch {
-    // Ignore cleanup errors
-  }
+  await saveDjFolderHandles([]);
 }
 
-/** Saves a lightweight snapshot of the indexed DJ folder contents to detect changes on next startup. */
-export async function saveDjFolderSnapshot(
+/** Saves a lightweight snapshot of a specific DJ folder's contents to detect changes on next startup. */
+export async function saveDjFolderSnapshotById(
+  folderId: string,
   folderName: string,
   files: FolderAudioFile[]
 ): Promise<void> {
@@ -215,7 +323,12 @@ export async function saveDjFolderSnapshot(
     const db = await openStudioDb();
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(STORE_HANDLES, 'readwrite');
-      tx.objectStore(STORE_HANDLES).put(snapshot, DJ_FOLDER_SNAPSHOT_KEY);
+      const store = tx.objectStore(STORE_HANDLES);
+      const req = store.get(DJ_FOLDER_SNAPSHOTS_KEY);
+      req.onsuccess = () => {
+        const current = (req.result as Record<string, DjFolderSnapshot> | undefined) ?? {};
+        store.put({ ...current, [folderId]: snapshot }, DJ_FOLDER_SNAPSHOTS_KEY);
+      };
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error ?? new Error('Could not save folder snapshot.'));
     });
@@ -225,14 +338,20 @@ export async function saveDjFolderSnapshot(
   }
 }
 
-/** Loads the previously persisted DJ folder index snapshot from IndexedDB. */
-export async function loadDjFolderSnapshot(): Promise<DjFolderSnapshot | null> {
+/** Loads the previously persisted snapshot for a specific DJ folder from IndexedDB. */
+export async function loadDjFolderSnapshotById(
+  folderId: string
+): Promise<DjFolderSnapshot | null> {
   try {
     const db = await openStudioDb();
     const snapshot = await new Promise<DjFolderSnapshot | null>((resolve, reject) => {
       const tx = db.transaction(STORE_HANDLES, 'readonly');
-      const req = tx.objectStore(STORE_HANDLES).get(DJ_FOLDER_SNAPSHOT_KEY);
-      req.onsuccess = () => resolve((req.result as DjFolderSnapshot | undefined) ?? null);
+      const store = tx.objectStore(STORE_HANDLES);
+      const req = store.get(DJ_FOLDER_SNAPSHOTS_KEY);
+      req.onsuccess = () => {
+        const map = req.result as Record<string, DjFolderSnapshot> | undefined;
+        resolve(map?.[folderId] ?? null);
+      };
       req.onerror = () => reject(req.error);
     });
     db.close();
@@ -242,11 +361,50 @@ export async function loadDjFolderSnapshot(): Promise<DjFolderSnapshot | null> {
   }
 }
 
+/** Removes the persisted snapshot for a removed DJ folder. */
+export async function deleteDjFolderSnapshotById(folderId: string): Promise<void> {
+  try {
+    const db = await openStudioDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_HANDLES, 'readwrite');
+      const store = tx.objectStore(STORE_HANDLES);
+      const req = store.get(DJ_FOLDER_SNAPSHOTS_KEY);
+      req.onsuccess = () => {
+        const current = (req.result as Record<string, DjFolderSnapshot> | undefined) ?? {};
+        if (folderId in current) {
+          const next = { ...current };
+          delete next[folderId];
+          store.put(next, DJ_FOLDER_SNAPSHOTS_KEY);
+        }
+      };
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+  } catch {
+    // Ignore cleanup errors
+  }
+}
+
+/** Legacy single-folder snapshot save wrapper. */
+export async function saveDjFolderSnapshot(
+  folderName: string,
+  files: FolderAudioFile[]
+): Promise<void> {
+  await saveDjFolderSnapshotById(LEGACY_DJ_FOLDER_ID, folderName, files);
+}
+
+/** Legacy single-folder snapshot load wrapper. */
+export async function loadDjFolderSnapshot(): Promise<DjFolderSnapshot | null> {
+  return loadDjFolderSnapshotById(LEGACY_DJ_FOLDER_ID);
+}
+
 /** Compares a newly scanned file list against a previously stored folder snapshot. */
 export function diffFolderSnapshots(
   previous: DjFolderSnapshot | null,
   currentFolderName: string,
-  currentFiles: FolderAudioFile[]
+  currentFiles: FolderAudioFile[],
+  folderId?: string
 ): DjFolderDiffSummary {
   const scannedAt = Date.now();
   if (!previous || previous.folderName !== currentFolderName) {
@@ -258,6 +416,8 @@ export function diffFolderSnapshots(
       scannedAt,
     };
   }
+
+  const tagPath = (relPath: string) => (folderId ? `${folderId}::${relPath}` : relPath);
 
   const prevByPath = new Map<string, FolderFileSnapshotEntry>();
   for (const entry of previous.files) {
@@ -274,15 +434,15 @@ export function diffFolderSnapshots(
     currByPath.set(key, file);
     const prev = prevByPath.get(key);
     if (!prev) {
-      addedPaths.push(file.relativePath);
+      addedPaths.push(tagPath(file.relativePath));
     } else if (prev.fileSize !== file.fileSize || prev.lastModified !== file.lastModified) {
-      modifiedPaths.push(file.relativePath);
+      modifiedPaths.push(tagPath(file.relativePath));
     }
   }
 
   for (const [key, prev] of prevByPath) {
     if (!currByPath.has(key)) {
-      removedPaths.push(prev.relativePath);
+      removedPaths.push(tagPath(prev.relativePath));
     }
   }
 
@@ -318,7 +478,6 @@ export async function pickDjFolderHandle(): Promise<DirectoryHandleLike | null> 
 
   try {
     const handle = await showPicker({ id: 'obsidian-dj-folder', mode: 'read' });
-    await saveDjFolderHandle(handle);
     return handle;
   } catch (err) {
     if (err instanceof DOMException && err.name === 'AbortError') {
@@ -356,9 +515,12 @@ export async function verifyFolderPermission(
 
 /** Recursively indexes all supported audio files inside a DirectoryHandle. */
 export async function scanDirectoryHandle(
-  rootHandle: DirectoryHandleLike
+  rootHandle: DirectoryHandleLike,
+  folderMeta?: { folderId: string; folderName?: string }
 ): Promise<FolderAudioFile[]> {
   const results: FolderAudioFile[] = [];
+  const folderId = folderMeta?.folderId;
+  const folderName = folderMeta?.folderName ?? rootHandle.name;
 
   const walk = async (dir: DirectoryHandleLike, prefix: string) => {
     if (!dir.entries) return;
@@ -377,6 +539,8 @@ export async function scanDirectoryHandle(
             file,
             fileName: file.name,
             relativePath: relPath,
+            folderId,
+            folderName,
             fileSize: file.size,
             lastModified: file.lastModified ?? 0,
           });
@@ -395,7 +559,8 @@ export async function scanDirectoryHandle(
  * stripping the outer folder name so relative paths match scanDirectoryHandle output.
  */
 export function scanFileListFromDirectoryInput(
-  fileList: FileList | File[]
+  fileList: FileList | File[],
+  folderId?: string
 ): { folderName: string; files: FolderAudioFile[] } {
   const arr = Array.from(fileList);
   let detectedRoot = 'DJ Folder';
@@ -418,19 +583,34 @@ export function scanFileListFromDirectoryInput(
       localFilePath: resolveDesktopFilePath(file),
       fileName: file.name,
       relativePath,
+      folderId,
+      folderName: detectedRoot,
       fileSize: file.size,
       lastModified: file.lastModified ?? 0,
     });
+  }
+
+  for (const item of results) {
+    item.folderName = detectedRoot;
   }
 
   results.sort((a, b) => a.relativePath.localeCompare(b.relativePath));
   return { folderName: detectedRoot, files: results };
 }
 
-/** Extracts audio files (including nested directories) from a drag-and-drop DataTransfer. */
+export interface DroppedFolderGroup {
+  folderName: string;
+  files: FolderAudioFile[];
+}
+
+/** Extracts audio files (including one or more nested directories) from a drag-and-drop DataTransfer. */
 export async function extractDroppedAudioFiles(
   dataTransfer: DataTransfer
-): Promise<{ folderName: string | null; files: FolderAudioFile[] }> {
+): Promise<{
+  folderName: string | null;
+  files: FolderAudioFile[];
+  droppedFolders: DroppedFolderGroup[];
+}> {
   const items = Array.from(dataTransfer.items ?? []);
   const entries: FileSystemEntry[] = [];
   for (const item of items) {
@@ -449,17 +629,18 @@ export async function extractDroppedAudioFiles(
         fileSize: f.size,
         lastModified: f.lastModified ?? 0,
       }));
-    return { folderName: null, files: plain };
+    return {
+      folderName: null,
+      files: plain,
+      droppedFolders: plain.length > 0 ? [{ folderName: 'Dropped Files', files: plain }] : [],
+    };
   }
 
-  let droppedFolderName: string | null = null;
-  if (entries.length === 1 && entries[0].isDirectory) {
-    droppedFolderName = entries[0].name;
-  }
-
-  const collected: FolderAudioFile[] = [];
-
-  const readEntry = async (entry: FileSystemEntry, prefix: string): Promise<void> => {
+  const readEntryInto = async (
+    entry: FileSystemEntry,
+    prefix: string,
+    target: FolderAudioFile[]
+  ): Promise<void> => {
     if (entry.name.startsWith('.')) return;
 
     if (entry.isFile) {
@@ -469,7 +650,7 @@ export async function extractDroppedAudioFiles(
       });
       if (isSupportedAudioFile(file.name, file.type)) {
         const relPath = prefix ? `${prefix}/${file.name}` : file.name;
-        collected.push({
+        target.push({
           file,
           localFilePath: resolveDesktopFilePath(file),
           fileName: file.name,
@@ -490,26 +671,65 @@ export async function extractDroppedAudioFiles(
         if (batch.length === 0) break;
         allChildren.push(...batch);
       }
-      // If a single top-level folder was dropped, strip its root name to keep relativePath clean
-      const nextPrefix =
-        droppedFolderName && prefix === '' && entry.name === droppedFolderName
-          ? ''
-          : prefix
-          ? `${prefix}/${entry.name}`
-          : entry.name;
-
+      const nextPrefix = prefix ? `${prefix}/${entry.name}` : entry.name;
       for (const child of allChildren) {
-        await readEntry(child, nextPrefix);
+        await readEntryInto(child, nextPrefix, target);
       }
     }
   };
 
+  const droppedFolders: DroppedFolderGroup[] = [];
+  const looseFiles: FolderAudioFile[] = [];
+
   for (const entry of entries) {
-    await readEntry(entry, '');
+    if (entry.name.startsWith('.')) continue;
+    if (entry.isDirectory) {
+      const dirEntry = entry as FileSystemDirectoryEntry;
+      const reader = dirEntry.createReader();
+      const allChildren: FileSystemEntry[] = [];
+      while (true) {
+        const batch = await new Promise<FileSystemEntry[]>((resolve, reject) => {
+          reader.readEntries(resolve, reject);
+        });
+        if (batch.length === 0) break;
+        allChildren.push(...batch);
+      }
+      const groupFiles: FolderAudioFile[] = [];
+      for (const child of allChildren) {
+        await readEntryInto(child, '', groupFiles);
+      }
+      groupFiles.sort((a, b) => a.relativePath.localeCompare(b.relativePath));
+      if (groupFiles.length > 0) {
+        droppedFolders.push({ folderName: entry.name, files: groupFiles });
+      }
+    } else if (entry.isFile) {
+      await readEntryInto(entry, '', looseFiles);
+    }
   }
 
-  collected.sort((a, b) => a.relativePath.localeCompare(b.relativePath));
-  return { folderName: droppedFolderName, files: collected };
+  if (looseFiles.length > 0) {
+    looseFiles.sort((a, b) => a.relativePath.localeCompare(b.relativePath));
+    droppedFolders.push({ folderName: 'Dropped Files', files: looseFiles });
+  }
+
+  const droppedFolderName =
+    droppedFolders.length === 1 && entries.length === 1 && entries[0].isDirectory
+      ? droppedFolders[0].folderName
+      : droppedFolders.length > 1
+      ? droppedFolders.map((g) => g.folderName).join(', ')
+      : null;
+
+  const collected: FolderAudioFile[] =
+    droppedFolders.length === 1
+      ? droppedFolders[0].files
+      : droppedFolders.flatMap((group) =>
+          group.files.map((f) => ({
+            ...f,
+            folderName: group.folderName,
+          }))
+        );
+
+  return { folderName: droppedFolderName, files: collected, droppedFolders };
 }
 
 /**
