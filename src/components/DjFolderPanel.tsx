@@ -12,6 +12,7 @@ import {
   Folder,
   FolderOpen,
   FolderPlus,
+  Loader2,
   Pause,
   Plus,
   RefreshCw,
@@ -49,6 +50,8 @@ interface DjFolderPanelProps {
   masterBpm: number;
   /** Change summary detected when scanning assigned folders against their previous snapshots */
   folderDiffSummary?: DjFolderDiffSummary | null;
+  /** Whether a startup or manual DJ Folder check/scan is currently running */
+  isCheckingFolders?: boolean;
   /** Number of tracks currently decoding/analyzing for playlist import */
   importingCount: number;
   /** Whether background pre-analysis is currently scanning DJ folder tracks */
@@ -139,6 +142,7 @@ export const DjFolderPanel: React.FC<DjFolderPanelProps> = ({
   playlistTracks,
   masterBpm,
   folderDiffSummary = null,
+  isCheckingFolders = false,
   importingCount,
   isAnalyzingFolder,
   folderAnalysisProgress,
@@ -535,18 +539,28 @@ export const DjFolderPanel: React.FC<DjFolderPanelProps> = ({
           title="Expand DJ Folders"
           className="min-w-0 flex-1 flex items-center gap-2 text-left cursor-pointer group"
         >
-          <FolderOpen
-            className={`w-3.5 h-3.5 shrink-0 ${
-              hasLinkedFolders ? 'text-om-accent' : 'text-om-text-faint'
-            }`}
-          />
+          {isCheckingFolders ? (
+            <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin text-om-accent" />
+          ) : (
+            <FolderOpen
+              className={`w-3.5 h-3.5 shrink-0 ${
+                hasLinkedFolders ? 'text-om-accent' : 'text-om-text-faint'
+              }`}
+            />
+          )}
           <span className="font-display text-xs font-semibold text-om-text group-hover:text-om-accent transition-colors truncate">
             {headerTitle}
           </span>
-          {djFolderFiles.length > 0 && (
-            <span className="text-[10px] font-mono tabular-nums text-om-text-faint shrink-0">
-              ({djFolderFiles.length})
+          {isCheckingFolders ? (
+            <span className="text-[10px] font-mono text-om-accent-bright shrink-0">
+              DJ Folder Check is running...
             </span>
+          ) : (
+            djFolderFiles.length > 0 && (
+              <span className="text-[10px] font-mono tabular-nums text-om-text-faint shrink-0">
+                ({djFolderFiles.length})
+              </span>
+            )
           )}
         </button>
         {onToggleCollapse && (
@@ -595,16 +609,22 @@ export const DjFolderPanel: React.FC<DjFolderPanelProps> = ({
           title="Expand DJ Folders"
           className="flex-1 w-full flex flex-col items-center justify-start gap-2 pt-1 cursor-pointer group overflow-hidden"
         >
-          <FolderOpen
-            className={`w-3.5 h-3.5 shrink-0 ${
-              hasLinkedFolders ? 'text-om-accent' : 'text-om-text-faint'
-            }`}
-          />
+          {isCheckingFolders ? (
+            <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin text-om-accent" />
+          ) : (
+            <FolderOpen
+              className={`w-3.5 h-3.5 shrink-0 ${
+                hasLinkedFolders ? 'text-om-accent' : 'text-om-text-faint'
+              }`}
+            />
+          )}
           <span
             style={{ writingMode: 'vertical-rl' }}
             className="rotate-180 text-[11px] font-display font-semibold tracking-wide text-om-text-muted group-hover:text-om-text transition-colors whitespace-nowrap"
           >
-            DJ Folders{djFolderFiles.length > 0 ? ` (${djFolderFiles.length})` : ''}
+            {isCheckingFolders
+              ? 'DJ Folder Check is running...'
+              : `DJ Folders${djFolderFiles.length > 0 ? ` (${djFolderFiles.length})` : ''}`}
           </span>
         </button>
       </section>
@@ -664,19 +684,25 @@ export const DjFolderPanel: React.FC<DjFolderPanelProps> = ({
               {headerTitle}
             </h2>
             <p className="text-[11px] text-om-text-faint font-mono tabular-nums truncate">
-              {djFolderFiles.length > 0
-                ? `${analysisStats.analyzed}/${analysisStats.total} BPM/Key scanned`
-                : pendingPermissionFolders.length > 0
-                ? `${pendingPermissionFolders.length} ${
-                    pendingPermissionFolders.length === 1 ? 'folder needs' : 'folders need'
-                  } access`
-                : hasLinkedFolders
-                ? '0 audio files found'
-                : 'No folders linked'}
-              {pendingPermissionFolders.length > 0 && djFolderFiles.length > 0
-                ? ` · ${pendingPermissionFolders.length} needs access`
-                : ''}
-              {importingCount > 0 ? ` · Importing ${importingCount}...` : ''}
+              {isCheckingFolders && djFolderFiles.length === 0 ? (
+                <span className="text-om-accent-bright">DJ Folder Check is running...</span>
+              ) : (
+                <>
+                  {djFolderFiles.length > 0
+                    ? `${analysisStats.analyzed}/${analysisStats.total} BPM/Key scanned`
+                    : pendingPermissionFolders.length > 0
+                    ? `${pendingPermissionFolders.length} ${
+                        pendingPermissionFolders.length === 1 ? 'folder needs' : 'folders need'
+                      } access`
+                    : hasLinkedFolders
+                    ? '0 audio files found'
+                    : 'No folders linked'}
+                  {pendingPermissionFolders.length > 0 && djFolderFiles.length > 0
+                    ? ` · ${pendingPermissionFolders.length} needs access`
+                    : ''}
+                  {importingCount > 0 ? ` · Importing ${importingCount}...` : ''}
+                </>
+              )}
             </p>
           </div>
         </div>
@@ -730,18 +756,23 @@ export const DjFolderPanel: React.FC<DjFolderPanelProps> = ({
             <button
               type="button"
               onClick={onSyncDjFolders}
+              disabled={isCheckingFolders}
               title={
-                pendingPermissionFolders.length > 0
+                isCheckingFolders
+                  ? 'DJ Folder Check is running...'
+                  : pendingPermissionFolders.length > 0
                   ? 'Reconnect & rescan all linked DJ Folders'
                   : 'Rescan all linked DJ Folders for changes'
               }
-              className={`p-1.5 rounded-md border transition-colors cursor-pointer ${
-                pendingPermissionFolders.length > 0
-                  ? 'bg-om-accent/15 hover:bg-om-accent/25 text-om-accent-bright border-om-accent/40'
-                  : 'bg-om-control hover:bg-om-control-hover text-om-text-muted hover:text-om-text border-white/[0.08]'
+              className={`p-1.5 rounded-md border transition-colors ${
+                isCheckingFolders
+                  ? 'bg-om-accent/15 text-om-accent-bright border-om-accent/40 cursor-wait'
+                  : pendingPermissionFolders.length > 0
+                  ? 'bg-om-accent/15 hover:bg-om-accent/25 text-om-accent-bright border-om-accent/40 cursor-pointer'
+                  : 'bg-om-control hover:bg-om-control-hover text-om-text-muted hover:text-om-text border-white/[0.08] cursor-pointer'
               }`}
             >
-              <RefreshCw className="w-3.5 h-3.5" />
+              <RefreshCw className={`w-3.5 h-3.5 ${isCheckingFolders ? 'animate-spin' : ''}`} />
             </button>
           )}
           {hasLinkedFolders && (
@@ -957,8 +988,20 @@ export const DjFolderPanel: React.FC<DjFolderPanelProps> = ({
         </div>
       )}
 
+      {/* Active DJ Folder Check Indicator (when files are already listed) */}
+      {isCheckingFolders && djFolderFiles.length > 0 && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="px-3 py-1.5 border-b border-om-accent/25 bg-om-accent/10 text-om-accent-bright text-[11px] flex items-center gap-2 shrink-0"
+        >
+          <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+          <span className="truncate font-medium">DJ Folder Check is running...</span>
+        </div>
+      )}
+
       {/* Startup / Resync Folder Change Indicator */}
-      {djFolderFiles.length > 0 && folderDiffSummary?.hasBaseline && (
+      {!isCheckingFolders && djFolderFiles.length > 0 && folderDiffSummary?.hasBaseline && (
         <div
           className={`px-3 py-1.5 border-b text-[11px] flex items-center justify-between gap-2 shrink-0 ${
             folderDiffParts.length > 0
@@ -986,6 +1029,28 @@ export const DjFolderPanel: React.FC<DjFolderPanelProps> = ({
 
       {/* Main DJ Folder Body: Empty State or Subfolder + File Browser */}
       {djFolderFiles.length === 0 ? (
+        isCheckingFolders ? (
+          <div className="flex-1 min-h-0 flex flex-col items-center p-3 text-center overflow-y-auto">
+            <div
+              role="status"
+              aria-live="polite"
+              className="w-full my-auto rounded-lg border border-om-accent/30 bg-om-well px-4 py-5 flex flex-col items-center justify-center gap-2.5"
+            >
+              <div className="w-9 h-9 rounded-md bg-om-accent/10 border border-om-accent/30 flex items-center justify-center text-om-accent shrink-0">
+                <Loader2 className="w-4 h-4 animate-spin" />
+              </div>
+              <div className="w-full max-w-[440px] space-y-1">
+                <p className="text-xs font-semibold text-om-text">
+                  DJ Folder Check is running...
+                </p>
+                <p className="text-[11px] text-om-text-subtle leading-snug">
+                  Scanning your linked DJ {linkedFolders.length === 1 ? 'Folder' : 'Folders'} for
+                  audio tracks and updates. Your files will appear here automatically once finished.
+                </p>
+              </div>
+            </div>
+          </div>
+        ) : (
         <div className="flex-1 min-h-0 flex flex-col items-center p-3 text-center overflow-y-auto">
           <div
             onClick={
@@ -1050,6 +1115,7 @@ export const DjFolderPanel: React.FC<DjFolderPanelProps> = ({
             </p>
           </div>
         </div>
+        )
       ) : (
         <div className="flex-1 min-h-0 flex overflow-hidden">
           {/* Subfolder List (shown when inspecting a single root folder with nested subfolders) */}

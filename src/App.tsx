@@ -280,6 +280,8 @@ function AppStudio() {
   const linkedFoldersRef = useRef<LinkedFolderRecord[]>([]);
   linkedFoldersRef.current = linkedFolders;
   const [djFolderChecked, setDjFolderChecked] = useState(false);
+  const [activeFolderCheckCount, setActiveFolderCheckCount] = useState(0);
+  const isCheckingDjFolders = !djFolderChecked || activeFolderCheckCount > 0;
   const [folderDiffSummary, setFolderDiffSummary] = useState<DjFolderDiffSummary | null>(null);
   const [isAnalyzingFolder, setIsAnalyzingFolder] = useState(false);
   const [folderAnalysisProgress, setFolderAnalysisProgress] = useState<{
@@ -539,6 +541,8 @@ function AppStudio() {
       const scannableTargets = targets.filter((t) => t.handle !== null || Boolean(t.desktopPath));
       if (scannableTargets.length === 0) return [];
 
+      setActiveFolderCheckCount((count) => count + 1);
+      try {
       let anyGranted = false;
       let deniedCount = 0;
       let hasAnyBaseline = false;
@@ -711,6 +715,9 @@ function AppStudio() {
       }
 
       return allScannedFiles;
+      } finally {
+        setActiveFolderCheckCount((count) => Math.max(0, count - 1));
+      }
     },
     []
   );
@@ -3795,6 +3802,7 @@ function AppStudio() {
             playlistTracks={tracks}
             masterBpm={nleProject.masterBpm}
             folderDiffSummary={folderDiffSummary}
+            isCheckingFolders={isCheckingDjFolders}
             importingCount={importingCount}
             isAnalyzingFolder={isAnalyzingFolder}
             folderAnalysisProgress={folderAnalysisProgress}
